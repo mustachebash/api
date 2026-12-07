@@ -161,6 +161,7 @@ export async function getOrders({
 
 export type OrderInput = {
 	paymentMethodNonce: string;
+	deviceData?: string;
 
 	cart: {
 		productId: string;
@@ -177,7 +178,7 @@ export type OrderInput = {
 
 	targetGuestId?: string;
 };
-export async function createOrder({ paymentMethodNonce, cart = [], customer = {}, promoId, targetGuestId }: OrderInput) {
+export async function createOrder({ paymentMethodNonce, deviceData, cart = [], customer = {}, promoId, targetGuestId }: OrderInput) {
 	// First do some validation
 	if (!cart.length || !paymentMethodNonce || !customer.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
 
@@ -189,6 +190,8 @@ export async function createOrder({ paymentMethodNonce, cart = [], customer = {}
 			ON p.id = oi.product_id
 		WHERE p.id in ${sql(cart.map(i => i.productId))}
 		AND status = 'active'
+		AND (NOT (p.meta ? 'saleStartsAt') OR now() >= (p.meta->>'saleStartsAt')::timestamptz)
+		AND (NOT (p.meta ? 'saleEndsAt') OR now() < (p.meta->>'saleEndsAt')::timestamptz)
 		GROUP BY 1
 	`
 	).map(p => ({
@@ -264,6 +267,11 @@ export async function createOrder({ paymentMethodNonce, cart = [], customer = {}
 		const product = products.find(p => p.id === i.productId),
 			bundledProduct = bundledProducts.find(p => p.targetProductId === i.productId),
 			remaining = typeof product.maxQuantity === 'number' && product.maxQuantity > 0 ? product.maxQuantity - product.totalSold : null;
+
+		// The storefront offers at most four per product; single-use promos can explicitly grant a larger bundle.
+		if (i.quantity > 4 && !(promo?.type === 'single-use' && promo.productId === i.productId && (promo.productQuantity ?? 0) >= i.quantity)) {
+			throw new OrdersServiceError('Purchase quantity exceeded', 'INVALID');
+		}
 
 		// Special promo quantity check
 		if (promo && promo.productId === i.productId && promo.type === 'single-use' && promo.productQuantity < i.quantity) throw new OrdersServiceError('Promo quantity exceeded', 'INVALID');
@@ -388,6 +396,8 @@ export async function createOrder({ paymentMethodNonce, cart = [], customer = {}
 		// Get the amount to charge based on the product passed in
 		amount,
 		paymentMethodNonce: paymentMethodNonce,
+		...(deviceData && { deviceData }),
+		customer: { firstName: customer.firstName.trim(), lastName: customer.lastName.trim(), email: normalizedEmail },
 		// TODO: include the product ids and quantities
 		customFields: {
 			customer_id: dbCustomer.id,

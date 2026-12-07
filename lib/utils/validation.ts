@@ -666,8 +666,11 @@ export function validateOrderCreate(body: unknown): ValidationResult<OrderInput>
 		if (!isString(item.productId)) {
 			return { valid: false, error: `cart[${i}].productId is required and must be a string` };
 		}
-		if (!isNumber(item.quantity) || item.quantity < 1) {
-			return { valid: false, error: `cart[${i}].quantity is required and must be a positive number` };
+		if (!isNumber(item.quantity) || !Number.isSafeInteger(item.quantity) || item.quantity < 1) {
+			return { valid: false, error: `cart[${i}].quantity is required and must be a positive integer` };
+		}
+		if (validatedCart.some(existing => existing.productId === item.productId)) {
+			return { valid: false, error: 'cart must not contain duplicate products' };
 		}
 		validatedCart.push({
 			productId: item.productId,
@@ -703,6 +706,12 @@ export function validateOrderCreate(body: unknown): ValidationResult<OrderInput>
 	};
 
 	// Optional fields
+	if (body.deviceData !== undefined) {
+		if (!isString(body.deviceData) || body.deviceData.length === 0 || body.deviceData.length > 10000) {
+			return { valid: false, error: 'deviceData must be a non-empty string of at most 10000 characters' };
+		}
+		data.deviceData = body.deviceData;
+	}
 	if (body.promoId !== undefined) {
 		if (!isString(body.promoId)) {
 			return { valid: false, error: 'promoId must be a string if provided' };
