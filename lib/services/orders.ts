@@ -8,7 +8,7 @@ import { v4 as uuidV4 } from 'uuid';
 import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
 import { createGuest, updateGuest, type Guest } from '../services/guests.js';
-import { getProduct, type Product } from '../services/products.js';
+import { getProduct, rollProductTier, syncTimedProductRollovers, type Product } from '../services/products.js';
 import type { Customer } from '../services/customers.js';
 import type { Transaction } from '../services/transactions.js';
 import type { Promo } from '../services/promos.js';
@@ -183,6 +183,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	// First do some validation
 	if (!cart.length || !paymentMethodNonce || !customer?.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
 
+	await syncTimedProductRollovers();
+
 	const products = (
 		await sql<(Omit<Product, 'price'> & { price: string; totalSold: string })[]>`
 		SELECT p.*, COALESCE(SUM(oi.quantity), 0) as total_sold
@@ -263,7 +265,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	// if(!products.length || products.length !== cart.length) throw new OrdersServiceError('Empty/Invalid items in cart', 'INVALID');
 	if (!products.length || products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
 
-	const productsToArchive: { id: string; eventId?: string; nextTierProductId: string | null }[] = [];
+	const productsToArchive: Pick<Product, 'id' | 'meta'>[] = [];
 	const orderDetails = cart.map(i => {
 		const product = products.find(p => p.id === i.productId);
 		if (!product) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
@@ -289,11 +291,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 			const totalSold = product.totalSold + i.quantity;
 
 			if (totalSold >= product.maxQuantity) {
-				productsToArchive.push({
-					id: product.id,
-					eventId: product.eventId,
-					nextTierProductId: typeof product.meta.nextTierProductId === 'string' ? product.meta.nextTierProductId : null
-				});
+				productsToArchive.push(product);
 			}
 		}
 
@@ -304,31 +302,12 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		};
 	});
 
-	// Do some janky non-transactional tier rolling for now
-	try {
-		for (const pta of productsToArchive) {
-			await sql`
-				UPDATE products
-				SET status = 'archived', updated = now()
-				WHERE id = ${pta.id}
-			`;
-
-			if (pta.nextTierProductId) {
-				await sql`
-					UPDATE products
-					SET status = 'active', updated = now()
-					WHERE id = ${pta.nextTierProductId}
-				`;
-
-				await sql`
-					UPDATE events
-					SET meta = jsonb_set(meta, '{currentTicket}', ${pta.nextTierProductId})
-					WHERE id = ${pta.eventId ?? null}
-				`;
-			}
+	for (const product of productsToArchive) {
+		try {
+			await rollProductTier(product, 'quantity');
+		} catch (e) {
+			log.error({ err: e, productId: product.id }, 'Failed to archive sold out product');
 		}
-	} catch (e) {
-		log.error(e, 'Failed to archive sold out products');
 	}
 
 	const productSubtotal = orderDetails

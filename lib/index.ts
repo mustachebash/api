@@ -6,6 +6,7 @@ import cors from '@koa/cors';
 import { v4 as uuidV4 } from 'uuid';
 import log, { Logger } from './utils/log.js';
 import apiRouter from './routes/index.js';
+import { syncTimedProductRollovers } from './services/products.js';
 
 type JSONValue = string | number | boolean | null | { [x: string]: JSONValue | unknown } | JSONValue[];
 
@@ -195,4 +196,17 @@ app.on('error', (err, ctx) => {
 	}
 });
 
-app.listen(4000, () => log.info(`Mustache Bash API ${process.env.npm_package_version} listening on port 4000`));
+async function runTimedProductRollovers() {
+	try {
+		await syncTimedProductRollovers();
+	} catch (err) {
+		log.error({ err }, 'Timed product rollover failed');
+	} finally {
+		setTimeout(runTimedProductRollovers, 60_000).unref();
+	}
+}
+
+app.listen(4000, () => {
+	log.info(`Mustache Bash API ${process.env.npm_package_version} listening on port 4000`);
+	void runTimedProductRollovers();
+});

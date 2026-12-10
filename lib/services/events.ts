@@ -5,6 +5,7 @@
  */
 import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
+import { syncTimedProductRollovers } from './products.js';
 import type { EventCreateInput } from '../utils/validation.js';
 
 class EventsServiceError extends Error {
@@ -170,6 +171,8 @@ type EventSettings = {
 export async function getEventSettings(id: string): Promise<EventSettings> {
 	let event: EventSettings | undefined;
 	try {
+		await syncTimedProductRollovers(id);
+
 		[event] = await sql<EventSettings[]>`
 			SELECT
 				e.id,

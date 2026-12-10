@@ -46,6 +46,97 @@ export type Product = {
 
 type ProductRow = Omit<Product, 'price'> & { price: string };
 
+type ProductTier = Pick<Product, 'id' | 'meta'> & { eventId: string | null; status: string | null };
+
+function getNextTierProductId({ id, meta }: Pick<Product, 'id' | 'meta'>): string | null {
+	const nextId = meta.nextTierProductId;
+	if (typeof nextId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(nextId)) return null;
+
+	const normalizedId = nextId.toLowerCase();
+	return normalizedId === id ? null : normalizedId;
+}
+
+function getSaleEndTime({ meta }: Pick<Product, 'meta'>): number {
+	return typeof meta.saleEndsAt === 'string' ? Date.parse(meta.saleEndsAt) : NaN;
+}
+
+export async function rollProductTier(product: Pick<Product, 'id' | 'meta'>, trigger: 'quantity' | 'time'): Promise<ProductTier | undefined> {
+	const nextId = getNextTierProductId(product);
+
+	return sql.begin(async tx => {
+		// Lock both rows in a consistent order so checkout and the scheduler can roll the same tier safely.
+		const tiers = await tx<ProductTier[]>`
+			SELECT id, event_id, status, meta
+			FROM products
+			WHERE id IN (${product.id}, ${nextId})
+			ORDER BY id
+			FOR UPDATE
+		`;
+		const current = tiers.find(tier => tier.id === product.id);
+		const next = tiers.find(tier => tier.id === nextId);
+		if (!current || getNextTierProductId(current) !== nextId) return;
+		if (trigger === 'time') {
+			if (!(getSaleEndTime(current) <= Date.now()) || !next || next.eventId !== current.eventId) return;
+			// Another request may have advanced this tier while we waited for the lock.
+			if (current.status === 'archived') return next;
+			if (next.status !== 'inactive' && next.status !== 'active') return;
+		}
+		if (current.status !== 'active') return;
+
+		await tx`
+			UPDATE products
+			SET status = 'archived', updated = now()
+			WHERE id = ${current.id}
+		`;
+
+		if (next) {
+			await tx`
+				UPDATE products
+				SET status = 'active', updated = now()
+				WHERE id = ${next.id}
+			`;
+
+			if (current.eventId) {
+				await tx`
+					UPDATE events
+					SET meta = jsonb_set(meta, '{currentTicket}', to_jsonb(${next.id}::text))
+					WHERE id = ${current.eventId}
+					${trigger === 'time' ? tx`AND (meta->>'currentTicket' IS NULL OR meta->>'currentTicket' = ${current.id})` : tx``}
+				`;
+			}
+		}
+
+		return next;
+	});
+}
+
+export async function syncTimedProductRollovers(eventId?: string): Promise<void> {
+	const candidates = await sql<ProductTier[]>`
+		SELECT id, event_id, status, meta
+		FROM products
+		WHERE status = 'active'
+			AND meta ? 'saleEndsAt'
+			AND meta ? 'nextTierProductId'
+			${eventId ? sql`AND event_id = ${eventId}` : sql``}
+	`;
+
+	const now = Date.now();
+	const due = candidates
+		.map(product => ({ product, saleEndTime: getSaleEndTime(product) }))
+		.filter(({ saleEndTime }) => saleEndTime <= now)
+		.sort((a, b) => a.saleEndTime - b.saleEndTime);
+
+	for (const { product } of due) {
+		let current: ProductTier | undefined = product;
+		const visited = new Set<string>();
+		// Catch up if the API was offline past multiple cutoffs.
+		while (current && getSaleEndTime(current) <= now && getNextTierProductId(current) && !visited.has(current.id)) {
+			visited.add(current.id);
+			current = await rollProductTier(current, 'time');
+		}
+	}
+}
+
 export async function createProduct({ price, name, description, type, maxQuantity, eventId, admissionTier, targetProductId, promo, meta }: Omit<Product, 'id'>) {
 	if (!name || !description || !type) throw new ProductsServiceError('Missing product data', 'INVALID');
 	if (typeof price !== 'number') throw new ProductsServiceError('Price must be a number', 'INVALID');
