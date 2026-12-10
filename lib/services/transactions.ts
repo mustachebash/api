@@ -7,10 +7,10 @@ import { sql } from '../utils/db.js';
 import { braintree as btConfig } from '../config.js';
 
 const gateway = new braintree.BraintreeGateway({
-	environment: braintree.Environment[btConfig.environment],
-	merchantId: btConfig.merchantId,
-	publicKey: btConfig.publicKey,
-	privateKey: btConfig.privateKey
+	environment: braintree.Environment[btConfig.environment as keyof typeof braintree.Environment],
+	merchantId: btConfig.merchantId!,
+	publicKey: btConfig.publicKey!,
+	privateKey: btConfig.privateKey!
 });
 
 class TransactionsServiceError extends Error {

@@ -18,7 +18,7 @@ export async function authorizeUser(ctx: AppContext, next: Next) {
 			role
 		};
 	} catch (e) {
-		throw ctx.throw(401, e, { expose: false });
+		throw ctx.throw(401, e instanceof Error ? e : 'Unauthorized', { expose: false });
 	}
 
 	await next();

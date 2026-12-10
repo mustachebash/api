@@ -3,7 +3,7 @@
  * Handles all product actions
  * @type {Object}
  */
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
 
 class ProductsServiceError extends Error {
@@ -93,7 +93,7 @@ export async function createProduct({ price, name, description, type, maxQuantit
 	try {
 		const [createdProduct] = (
 			await sql<ProductRow[]>`
-			INSERT INTO products ${sql(product)}
+			INSERT INTO products ${sql({ ...product, meta: sql.json(product.meta as JSONValue) })}
 			RETURNING ${sql(productColumns)}
 		`
 		).map(convertPriceToNumber);

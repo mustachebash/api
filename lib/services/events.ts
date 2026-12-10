@@ -3,8 +3,9 @@
  * Handles all event actions
  * @type {Object}
  */
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
+import type { EventCreateInput } from '../utils/validation.js';
 
 class EventsServiceError extends Error {
 	code: string;
@@ -85,7 +86,7 @@ export async function getEvent(id: string): Promise<Event> {
 	return event;
 }
 
-export async function createEvent(newEvent: Record<string, unknown>): Promise<Event> {
+export async function createEvent(newEvent: EventCreateInput): Promise<Event> {
 	for (const u in newEvent) {
 		// Fields whitelist
 		if (!['id', 'date', 'name', 'openingSales', 'salesEnabled', 'maxCapacity', 'alcoholRevenue', 'foodRevenue', 'status', 'budget', 'meta'].includes(u))
@@ -93,25 +94,18 @@ export async function createEvent(newEvent: Record<string, unknown>): Promise<Ev
 	}
 
 	const event = {
+		...newEvent,
 		id: newEvent.id ?? uuidV4(),
 		status: 'active',
-		date: newEvent.date,
-		name: newEvent.name,
-		openingSales: newEvent.openingSales,
-		salesEnabled: newEvent.salesEnabled,
-		maxCapacity: newEvent.maxCapacity,
-		budget: newEvent.budget,
-		alcoholRevenue: newEvent.alcoholRevenue,
-		foodRevenue: newEvent.foodRevenue,
 		meta: {
-			...(newEvent.meta as Record<string, unknown>)
+			...newEvent.meta
 		}
 	};
 
 	try {
 		const [createdEvent] = (
 			await sql<EventRow[]>`
-			INSERT INTO events ${sql(event)}
+			INSERT INTO events ${sql({ ...event, meta: sql.json(event.meta as JSONValue) })}
 			RETURNING ${sql(eventColumns)}
 		`
 		).map(convertNumericTypeToNumbers);

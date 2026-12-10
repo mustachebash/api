@@ -3,7 +3,7 @@
  * Handles all promo actions
  * @type {Object}
  */
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
 
 class PromoServiceError extends Error {
@@ -120,7 +120,7 @@ export async function createPromo({ price, flatDiscount, percentDiscount, maxUse
 	try {
 		const [createdPromo] = (
 			await sql<PromoRow[]>`
-			INSERT INTO promos ${sql(promo)}
+			INSERT INTO promos ${sql({ ...promo, meta: sql.json(promo.meta as JSONValue) })}
 			RETURNING ${sql(promoColumns)}
 		`
 		).map(convertPriceAndDiscountsToNumbers);

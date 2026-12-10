@@ -7,18 +7,20 @@ import jwt from 'jsonwebtoken';
 import { v4 as uuidV4 } from 'uuid';
 import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
-import { createGuest, updateGuest } from '../services/guests.js';
+import { createGuest, updateGuest, type Guest } from '../services/guests.js';
 import { getProduct, type Product } from '../services/products.js';
+import type { Customer } from '../services/customers.js';
+import type { Transaction } from '../services/transactions.js';
 import type { Promo } from '../services/promos.js';
 import { braintree as btConfig, jwt as jwtConfig } from '../config.js';
 
 const { orderSecret } = jwtConfig;
 
 const gateway = new braintree.BraintreeGateway({
-	environment: braintree.Environment[btConfig.environment],
-	merchantId: btConfig.merchantId,
-	publicKey: btConfig.publicKey,
-	privateKey: btConfig.privateKey
+	environment: braintree.Environment[btConfig.environment as keyof typeof braintree.Environment],
+	merchantId: btConfig.merchantId!,
+	publicKey: btConfig.publicKey!,
+	privateKey: btConfig.privateKey!
 });
 
 class OrdersServiceError extends Error {
@@ -69,11 +71,10 @@ const aggregateOrderItems = sql`
 	) as items
 `;
 
-const convertAmountToNumber = <T extends OrderRow | OrderRowWithItems>(o: T): T extends OrderRowWithItems ? OrderWithItems : Order =>
-	({
-		...o,
-		amount: Number(o.amount)
-	}) as T extends OrderRowWithItems ? OrderWithItems : Order;
+const convertAmountToNumber = <T extends OrderRow>(o: T) => {
+	const { amount, ...order } = o;
+	return { ...order, amount: Number(amount) };
+};
 
 export async function getOrders({
 	eventId,
@@ -84,9 +85,9 @@ export async function getOrders({
 	sort = 'desc'
 }: { eventId?: string; productId?: string; status?: string; limit?: number; orderBy?: string; sort?: 'asc' | 'desc' } = {}): Promise<OrderWithItems[]> {
 	try {
-		let orders;
+		let orders: OrderRowWithItems[];
 		if (eventId) {
-			orders = await sql`
+			orders = await sql<OrderRowWithItems[]>`
 				WITH FilteredOrders AS (
 					SELECT o.id
 					FROM orders as o
@@ -115,7 +116,7 @@ export async function getOrders({
 				${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
 			`;
 		} else if (productId) {
-			orders = await sql`
+			orders = await sql<OrderRowWithItems[]>`
 				WITH FilteredOrders AS (
 					SELECT o.id
 					FROM orders as o
@@ -137,7 +138,7 @@ export async function getOrders({
 				${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
 			`;
 		} else {
-			orders = await sql`
+			orders = await sql<OrderRowWithItems[]>`
 				SELECT
 					${sql(orderColumns.map(c => `o.${c}`))},
 					${aggregateOrderItems}
@@ -178,12 +179,12 @@ export type OrderInput = {
 
 	targetGuestId?: string;
 };
-export async function createOrder({ paymentMethodNonce, deviceData, cart = [], customer = {}, promoId, targetGuestId }: OrderInput) {
+export async function createOrder({ paymentMethodNonce, deviceData, cart = [], customer, promoId, targetGuestId }: OrderInput) {
 	// First do some validation
-	if (!cart.length || !paymentMethodNonce || !customer.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
+	if (!cart.length || !paymentMethodNonce || !customer?.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
 
 	const products = (
-		await sql<(Product & { totalSold: string })[]>`
+		await sql<(Omit<Product, 'price'> & { price: string; totalSold: string })[]>`
 		SELECT p.*, COALESCE(SUM(oi.quantity), 0) as total_sold
 		FROM products as p
 		LEFT JOIN order_items as oi
@@ -196,8 +197,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	`
 	).map(p => ({
 		...p,
-		...(typeof p.price === 'string' ? { price: Number(p.price) } : {}),
-		...(typeof p.totalSold === 'string' ? { totalSold: Number(p.totalSold) } : {})
+		price: Number(p.price),
+		totalSold: Number(p.totalSold)
 	}));
 
 	// Fetch all matching bundled products - for now it's just tickets
@@ -214,7 +215,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		...(typeof p.price === 'string' ? { price: Number(p.price) } : {})
 	}));
 
-	let promo: Promo;
+	let promo: Promo | undefined;
 	if (promoId) {
 		[promo] = (
 			await sql<Promo[]>`
@@ -244,11 +245,11 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 
 	// targetGuestId is actually what the user sees as a "ticket", so the 1:1 restriction remains valid per upgrade product, however
 	// the API should maybe allow for an array of objects mapping guestIds to upgrade productIds so a user may upgrade multiple tickets at once
-	let targetGuest;
+	let targetGuest: Guest | undefined;
 	if (targetGuestId) {
-		if (products.length > 1 || products[0].type !== 'upgrade') throw new OrdersServiceError('Missing/incorrect Upgrade Product', 'INVALID');
+		if (products.length !== 1 || products[0].type !== 'upgrade') throw new OrdersServiceError('Missing/incorrect Upgrade Product', 'INVALID');
 
-		[targetGuest] = await sql`
+		[targetGuest] = await sql<Guest[]>`
 			SELECT *
 			FROM guests
 			WHERE id = ${targetGuestId}
@@ -262,11 +263,11 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	// if(!products.length || products.length !== cart.length) throw new OrdersServiceError('Empty/Invalid items in cart', 'INVALID');
 	if (!products.length || products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
 
-	const productsToArchive = [];
+	const productsToArchive: { id: string; eventId?: string; nextTierProductId: string | null }[] = [];
 	const orderDetails = cart.map(i => {
-		const product = products.find(p => p.id === i.productId),
-			bundledProduct = bundledProducts.find(p => p.targetProductId === i.productId),
-			remaining = typeof product.maxQuantity === 'number' && product.maxQuantity > 0 ? product.maxQuantity - product.totalSold : null;
+		const product = products.find(p => p.id === i.productId);
+		if (!product) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
+		const bundledProduct = bundledProducts.find(p => p.targetProductId === i.productId);
 
 		// The storefront offers at most four per product; single-use promos can explicitly grant a larger bundle.
 		if (i.quantity > 4 && !(promo?.type === 'single-use' && promo.productId === i.productId && (promo.productQuantity ?? 0) >= i.quantity)) {
@@ -274,12 +275,13 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		}
 
 		// Special promo quantity check
-		if (promo && promo.productId === i.productId && promo.type === 'single-use' && promo.productQuantity < i.quantity) throw new OrdersServiceError('Promo quantity exceeded', 'INVALID');
+		if (promo && promo.productId === i.productId && promo.type === 'single-use' && promo.productQuantity != null && promo.productQuantity < i.quantity)
+			throw new OrdersServiceError('Promo quantity exceeded', 'INVALID');
 
 		// Special upgrade quantity check
 		if (targetGuest && (targetGuest.admissionTier === product.admissionTier || i.quantity > 1)) throw new OrdersServiceError('Upgrade quantity exceeded', 'INVALID');
 
-		if (remaining !== null) {
+		if (typeof product.maxQuantity === 'number' && product.maxQuantity > 0) {
 			// So long as the product was active at start, don't worry if this individual order goes over the max
 			// This minimizes the amount of customers who are buying and get failed orders
 			// if(remaining < i.quantity) throw new OrdersServiceError('Purchase exceeds remaining quantity', 'INVALID');
@@ -290,7 +292,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 				productsToArchive.push({
 					id: product.id,
 					eventId: product.eventId,
-					nextTierProductId: product.meta.nextTierProductId ?? null
+					nextTierProductId: typeof product.meta.nextTierProductId === 'string' ? product.meta.nextTierProductId : null
 				});
 			}
 		}
@@ -321,7 +323,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 				await sql`
 					UPDATE events
 					SET meta = jsonb_set(meta, '{currentTicket}', ${pta.nextTierProductId})
-					WHERE id = ${pta.eventId}
+					WHERE id = ${pta.eventId ?? null}
 				`;
 			}
 		}
@@ -370,8 +372,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 
 	// Find or insert a customer record immediately before attempting charge
 	const normalizedEmail = customer.email.toLowerCase().trim();
-	let dbCustomer;
-	[dbCustomer] = await sql`
+	let dbCustomer: Customer;
+	[dbCustomer] = await sql<Customer[]>`
 		SELECT *
 		FROM customers
 		WHERE email = ${normalizedEmail}
@@ -385,7 +387,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 			email: normalizedEmail
 		};
 
-		[dbCustomer] = await sql`
+		[dbCustomer] = await sql<Customer[]>`
 			INSERT INTO customers ${sql(newCustomer)}
 			RETURNING *
 		`;
@@ -394,7 +396,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	const orderId = uuidV4();
 	const response = await gateway.transaction.sale({
 		// Get the amount to charge based on the product passed in
-		amount,
+		amount: String(amount),
 		paymentMethodNonce: paymentMethodNonce,
 		...(deviceData && { deviceData }),
 		customer: { firstName: customer.firstName.trim(), lastName: customer.lastName.trim(), email: normalizedEmail },
@@ -425,7 +427,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		id: orderId,
 		customerId: dbCustomer.id,
 		status: 'complete',
-		amount
+		amount,
+		...(promoId && promo ? { promoId } : {})
 	};
 
 	const orderItems = cart.map(i => ({
@@ -457,8 +460,6 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 
 	// If a promo was used, mark it as claimed
 	if (promoId && promo) {
-		order.promoId = promoId;
-
 		if (promo.type === 'single-use') {
 			await sql`
 				UPDATE promos
@@ -486,7 +487,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 
 	// Write a guest with the purchaser's name to the DB
 	orderDetails.forEach(i => {
-		if (i.product.type === 'ticket') {
+		if (i.product.type === 'ticket' && i.product.eventId && i.product.admissionTier) {
+			const { eventId, admissionTier } = i.product;
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {
 					try {
@@ -494,16 +496,16 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 							firstName: dbCustomer.firstName,
 							lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
 							createdReason: 'purchase',
-							eventId: i.product.eventId,
+							eventId,
 							orderId,
-							admissionTier: i.product.admissionTier
+							admissionTier
 						});
 					} catch (e) {
 						log.error(e, 'Error creating guest');
 					}
 				})();
 			}
-		} else if (i.product.type === 'upgrade') {
+		} else if (i.product.type === 'upgrade' && targetGuest && i.product.admissionTier) {
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {
 					try {
@@ -518,7 +520,8 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		}
 
 		// Handle bundled tickets
-		if (i.bundledProduct?.type === 'bundle-ticket') {
+		if (i.bundledProduct?.type === 'bundle-ticket' && i.bundledProduct.eventId && i.bundledProduct.admissionTier) {
+			const { eventId, admissionTier } = i.bundledProduct;
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {
 					try {
@@ -526,9 +529,9 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 							firstName: dbCustomer.firstName,
 							lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
 							createdReason: 'purchase',
-							eventId: i.bundledProduct.eventId,
+							eventId,
 							orderId,
-							admissionTier: i.bundledProduct.admissionTier
+							admissionTier
 						});
 					} catch (e) {
 						log.error(e, 'Error creating guest');
@@ -565,7 +568,7 @@ export async function generateOrderToken(id: string): Promise<string> {
 		{
 			iss: 'mustachebash',
 			aud: 'tickets',
-			iat: Math.round(order.created / 1000),
+			iat: Math.round(order.created.getTime() / 1000),
 			sub: id
 		},
 		orderSecret
@@ -673,24 +676,20 @@ export async function refundOrder(id: string): Promise<void> {
 		return;
 	}
 
-	const newTransaction = {
-		id: uuidV4(),
-		orderId: id,
-		processor: order.processor,
-		parentTransactionId: order.transactionId
-	};
+	let newTransaction: Pick<Transaction, 'id' | 'orderId' | 'processor' | 'parentTransactionId' | 'type' | 'processorTransactionId' | 'amount'> & { processorCreatedAt: string };
 
 	if (order.processor === 'braintree') {
 		let processorResponse;
+		let type: 'refund' | 'void';
 		try {
 			const { status: processorStatus } = await gateway.transaction.find(order.processorTransactionId);
 
 			if (['settled', 'settling'].includes(processorStatus)) {
 				processorResponse = await gateway.transaction.refund(order.processorTransactionId);
-				newTransaction.type = 'refund';
+				type = 'refund';
 			} else {
 				processorResponse = await gateway.transaction.void(order.processorTransactionId);
-				newTransaction.type = 'void';
+				type = 'void';
 			}
 		} catch (e) {
 			throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', e);
@@ -699,9 +698,16 @@ export async function refundOrder(id: string): Promise<void> {
 		// Sometimes the call is successful but the refund is not
 		if (!processorResponse.success) throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', processorResponse);
 
-		newTransaction.processorTransactionId = processorResponse.transaction.id;
-		newTransaction.processorCreatedAt = processorResponse.transaction.createdAt;
-		newTransaction.amount = Number(processorResponse.transaction.amount);
+		newTransaction = {
+			id: uuidV4(),
+			orderId: id,
+			processor: order.processor,
+			parentTransactionId: order.transactionId,
+			type,
+			processorTransactionId: processorResponse.transaction.id,
+			processorCreatedAt: processorResponse.transaction.createdAt,
+			amount: Number(processorResponse.transaction.amount)
+		};
 	} else {
 		throw new OrdersServiceError('Order not refunded', 'INVALID_PROCESSOR');
 	}
@@ -736,8 +742,8 @@ export async function createCompOrder({ promo }: { promo: Promo }): Promise<{ or
 	const lastName = nameParts.slice(1).join(' ') || '-';
 
 	const normalizedEmail = promo.recipientEmail.toLowerCase().trim();
-	let dbCustomer;
-	[dbCustomer] = await sql`
+	let dbCustomer: Customer;
+	[dbCustomer] = await sql<Customer[]>`
 		SELECT *
 		FROM customers
 		WHERE email = ${normalizedEmail}
@@ -750,7 +756,7 @@ export async function createCompOrder({ promo }: { promo: Promo }): Promise<{ or
 			lastName,
 			email: normalizedEmail
 		};
-		[dbCustomer] = await sql`
+		[dbCustomer] = await sql<Customer[]>`
 			INSERT INTO customers ${sql(newCustomer)}
 			RETURNING *
 		`;
@@ -776,16 +782,17 @@ export async function createCompOrder({ promo }: { promo: Promo }): Promise<{ or
 
 	const product = await getProduct(promo.productId);
 
+	const { eventId, admissionTier } = product;
 	const quantity = promo.productQuantity ?? 1;
-	for (let j = 0; j < quantity; j++) {
+	for (let j = 0; j < quantity && eventId && admissionTier; j++) {
 		try {
 			await createGuest({
 				firstName,
 				lastName: lastName + (j > 0 ? ` Guest ${j}` : ''),
 				createdReason: 'comp',
 				orderId,
-				eventId: product.eventId,
-				admissionTier: product.admissionTier
+				eventId,
+				admissionTier
 			});
 		} catch (e) {
 			log.error(e, 'Error creating comp guest');

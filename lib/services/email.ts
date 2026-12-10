@@ -9,9 +9,9 @@ import log from '../utils/log.js';
 import MailgunJs from 'mailgun-js';
 import MailChimpClient from 'mailchimp-api-v3';
 
-const mailgun = MailgunJs({ apiKey: config.mailgun.apiKey, domain: config.mailgun.domain });
+const mailgun = MailgunJs({ apiKey: config.mailgun.apiKey!, domain: config.mailgun.domain! });
 
-const mailchimp = new MailChimpClient(config.mailchimp.apiKey),
+const mailchimp = new MailChimpClient(config.mailchimp.apiKey!),
 	md5 = (string: string) => crypto.createHash('md5').update(string).digest('hex');
 
 /**
@@ -671,4 +671,3 @@ table[class=body] .article {
 		.then(mailgunResponse => log.info({ mailgunResponse, transfereeEmail, parentOrderId }, 'Transferee email sent'))
 		.catch(err => log.error({ err, transfereeEmail, parentOrderId }, 'Transferee email failed to send'));
 }
-/* eslint-enable */

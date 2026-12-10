@@ -177,7 +177,7 @@ apiRouter.post('/check-ins', authorizeUser, requiresPermission('doorman'), async
 			// if(Object.keys(codeStatuses).includes(e.code)) {
 			if (typeof e.code === 'string' && e.code in codeStatuses) {
 				ctx.status = codeStatuses[e.code];
-				return (ctx.body = e.context);
+				return (ctx.body = isRecordLike(e.context) ? e.context : null);
 			}
 		}
 
@@ -217,7 +217,7 @@ apiRouter.post('/authenticate', async ctx => {
 				break;
 		}
 
-		return (ctx.body = user);
+		return (ctx.body = user ?? null);
 	} catch (e) {
 		if (isServiceError(e) && e.code === 'UNAUTHORIZED') throw ctx.throw(401);
 
