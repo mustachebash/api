@@ -8,7 +8,7 @@ import { v4 as uuidV4 } from 'uuid';
 import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
 import { createGuest, updateGuest, type Guest } from '../services/guests.js';
-import { getProduct, rollProductTier, syncTimedProductRollovers, type Product } from '../services/products.js';
+import { getProduct, isProductAvailableForCheckout, productScheduleColumns, rollProductTier, syncProductAvailability, type Product } from '../services/products.js';
 import type { Customer } from '../services/customers.js';
 import type { Transaction } from '../services/transactions.js';
 import type { Promo } from '../services/promos.js';
@@ -183,39 +183,44 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	// First do some validation
 	if (!cart.length || !paymentMethodNonce || !customer?.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
 
-	await syncTimedProductRollovers();
+	await syncProductAvailability();
+
+	const checkoutTime = Date.now();
+	type CheckoutProduct = Pick<Product, 'id' | 'type' | 'meta' | 'maxQuantity' | 'eventId' | 'admissionTier' | 'targetProductId' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
+		price: string;
+		status: string | null;
+		checkoutGraceUntil: Date | null;
+	};
+	const checkoutColumns = sql`
+		p.id, p.type, p.price, p.status, p.meta, p.max_quantity, p.event_id, p.admission_tier, p.target_product_id, p.checkout_grace_until,
+		${productScheduleColumns}
+	`;
 
 	const products = (
-		await sql<(Omit<Product, 'price'> & { price: string; totalSold: string })[]>`
-		SELECT p.*, COALESCE(SUM(oi.quantity), 0) as total_sold
-		FROM products as p
-		LEFT JOIN order_items as oi
-			ON p.id = oi.product_id
-		WHERE p.id in ${sql(cart.map(i => i.productId))}
-		AND status = 'active'
-		AND (NOT (p.meta ? 'saleStartsAt') OR now() >= (p.meta->>'saleStartsAt')::timestamptz)
-		AND (NOT (p.meta ? 'saleEndsAt') OR now() < (p.meta->>'saleEndsAt')::timestamptz)
-		GROUP BY 1
-	`
-	).map(p => ({
-		...p,
-		price: Number(p.price),
-		totalSold: Number(p.totalSold)
-	}));
+		await sql<(CheckoutProduct & { totalSold: string })[]>`
+			SELECT ${checkoutColumns}, COALESCE(SUM(oi.quantity), 0) as total_sold
+			FROM products as p
+			LEFT JOIN order_items as oi ON p.id = oi.product_id
+			WHERE p.id in ${sql(cart.map(i => i.productId))}
+				AND (p.status = 'active' OR p.checkout_grace_until > now())
+			GROUP BY p.id
+		`
+	)
+		.filter(product => isProductAvailableForCheckout(product, checkoutTime))
+		.map(product => ({ ...product, price: Number(product.price), totalSold: Number(product.totalSold) }));
 
-	// Fetch all matching bundled products - for now it's just tickets
+	if (products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
+
+	// Fetch all matching bundled products - for now it's just tickets.
 	const bundledProducts = (
-		await sql<Product[]>`
-		SELECT p.*
-		FROM products as p
-		WHERE p.type = 'bundle-ticket'
-		AND p.target_product_id in ${sql(products.map(i => i.id))}
-		AND status = 'active'
-	`
-	).map(p => ({
-		...p,
-		...(typeof p.price === 'string' ? { price: Number(p.price) } : {})
-	}));
+		await sql<CheckoutProduct[]>`
+			SELECT ${checkoutColumns}
+			FROM products as p
+			WHERE p.type = 'bundle-ticket'
+				AND p.target_product_id in ${sql(products.map(i => i.id))}
+				AND (p.status = 'active' OR p.checkout_grace_until > now())
+		`
+	).filter(product => isProductAvailableForCheckout(product, checkoutTime));
 
 	let promo: Promo | undefined;
 	if (promoId) {
@@ -260,12 +265,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		if (!targetGuest || targetGuest.status !== 'active') throw new OrdersServiceError('Invalid target guest', 'INVALID');
 	}
 
-	// Ensure we have the all the products attempting to be purchased
-	// For now, use a slug of `GONE` since this should only occur when a product has become inactive since page load
-	// if(!products.length || products.length !== cart.length) throw new OrdersServiceError('Empty/Invalid items in cart', 'INVALID');
-	if (!products.length || products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
-
-	const productsToArchive: Pick<Product, 'id' | 'meta'>[] = [];
+	const productsToArchive: typeof products = [];
 	const orderDetails = cart.map(i => {
 		const product = products.find(p => p.id === i.productId);
 		if (!product) throw new OrdersServiceError('Unavailable items in cart', 'GONE');

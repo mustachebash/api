@@ -5,7 +5,7 @@
  */
 import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
-import { syncTimedProductRollovers } from './products.js';
+import { getProductAvailability, syncProductAvailability } from './products.js';
 import type { EventCreateInput } from '../utils/validation.js';
 
 class EventsServiceError extends Error {
@@ -154,6 +154,9 @@ type EventSettingsProduct = {
 	eventId: string;
 	admissionTier: string;
 	type: string;
+	availableFrom: string | null;
+	availableUntil: string | null;
+	nextTierProductId: string | null;
 	meta: Record<string, unknown>;
 };
 
@@ -171,7 +174,7 @@ type EventSettings = {
 export async function getEventSettings(id: string): Promise<EventSettings> {
 	let event: EventSettings | undefined;
 	try {
-		await syncTimedProductRollovers(id);
+		await syncProductAvailability(id);
 
 		[event] = await sql<EventSettings[]>`
 			SELECT
@@ -192,6 +195,9 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 							'eventId', p.event_id,
 							'admissionTier', p.admission_tier,
 							'type', p.type,
+							'availableFrom', p.available_from AT TIME ZONE 'UTC',
+							'availableUntil', p.available_until AT TIME ZONE 'UTC',
+							'nextTierProductId', p.next_tier_product_id,
 							'meta', p.meta
 						)
 					) FILTER (WHERE p.id IS NOT NULL),
@@ -211,6 +217,23 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
 
+	// Older storefronts read the sale window from product metadata.
+	event.products = event.products.map(product => {
+		const { start, end } = getProductAvailability({
+			availableFrom: product.availableFrom === null ? null : new Date(product.availableFrom),
+			availableUntil: product.availableUntil === null ? null : new Date(product.availableUntil),
+			meta: product.meta
+		});
+		return {
+			...product,
+			meta: {
+				...product.meta,
+				...(start !== null && { saleStartsAt: new Date(start).toISOString() }),
+				...(end !== null && { saleEndsAt: new Date(end).toISOString() }),
+				...(product.nextTierProductId !== null && { nextTierProductId: product.nextTierProductId })
+			}
+		};
+	});
 	return event;
 }
 
