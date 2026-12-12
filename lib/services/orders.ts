@@ -8,11 +8,13 @@ import { v4 as uuidV4 } from 'uuid';
 import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
 import { createGuest, updateGuest, type Guest } from '../services/guests.js';
-import { getProduct, isProductAvailableForCheckout, productScheduleColumns, rollProductTier, syncProductAvailability, type Product } from '../services/products.js';
+import { getProduct, getProductAvailability, productScheduleColumns, rollProductTier, type Product } from '../services/products.js';
 import type { Customer } from '../services/customers.js';
 import type { Transaction } from '../services/transactions.js';
 import type { Promo } from '../services/promos.js';
 import { braintree as btConfig, jwt as jwtConfig } from '../config.js';
+
+export const checkoutGraceMs = 5 * 60 * 1000;
 
 const { orderSecret } = jwtConfig;
 
@@ -71,10 +73,10 @@ const aggregateOrderItems = sql`
 	) as items
 `;
 
-const convertAmountToNumber = <T extends OrderRow>(o: T) => {
-	const { amount, ...order } = o;
-	return { ...order, amount: Number(amount) };
-};
+const convertAmountToNumber = <T extends OrderRow>(order: T): Omit<T, 'amount'> & { amount: number } => ({
+	...order,
+	amount: Number(order.amount)
+});
 
 export async function getOrders({
 	eventId,
@@ -183,15 +185,18 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	// First do some validation
 	if (!cart.length || !paymentMethodNonce || !customer?.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
 
-	await syncProductAvailability();
-
 	const checkoutTime = Date.now();
-	type CheckoutProduct = Pick<Product, 'id' | 'type' | 'meta' | 'maxQuantity' | 'eventId' | 'admissionTier' | 'targetProductId' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
+	type CheckoutProduct = Pick<Product, 'id' | 'meta' | 'maxQuantity' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
 		price: string;
-		status: string | null;
-	};
+	} & (
+			| { type: 'ticket'; eventId: string; admissionTier: string }
+			| { type: 'upgrade'; eventId: string | null; admissionTier: string }
+			| { type: 'accomodation' | 'donation' | 'fee'; eventId: string | null; admissionTier: string | null }
+		);
+	type BundleTicket = { id: string; targetProductId: string; eventId: string; admissionTier: string };
+
 	const checkoutColumns = sql`
-		p.id, p.type, p.price, p.status, p.meta, p.max_quantity, p.event_id, p.admission_tier, p.target_product_id,
+		p.id, p.type, p.price, p.meta, p.max_quantity, p.event_id, p.admission_tier,
 		${productScheduleColumns}
 	`;
 
@@ -202,24 +207,26 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 			LEFT JOIN order_items as oi ON p.id = oi.product_id
 			WHERE p.id in ${sql(cart.map(i => i.productId))}
 				AND p.status = 'active'
+				AND p.type <> 'bundle-ticket'
 			GROUP BY p.id
 		`
 	)
-		.filter(product => isProductAvailableForCheckout(product, checkoutTime))
+		.filter(product => {
+			const { start, end } = getProductAvailability(product);
+			return (start === null || (start <= checkoutTime && (end === null || start < end))) && (end === null || checkoutTime < end + checkoutGraceMs);
+		})
 		.map(product => ({ ...product, price: Number(product.price), totalSold: Number(product.totalSold) }));
 
 	if (products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
 
-	// Fetch all matching bundled products - for now it's just tickets.
-	const bundledProducts = (
-		await sql<CheckoutProduct[]>`
-			SELECT ${checkoutColumns}
-			FROM products as p
-			WHERE p.type = 'bundle-ticket'
-				AND p.target_product_id in ${sql(products.map(i => i.id))}
-				AND p.status = 'active'
-		`
-	).filter(product => isProductAvailableForCheckout(product, checkoutTime));
+	// Bundle tickets follow their target product's availability, including checkout grace.
+	const bundledProducts = await sql<BundleTicket[]>`
+		SELECT id, target_product_id, event_id, admission_tier
+		FROM products
+		WHERE type = 'bundle-ticket'
+			AND target_product_id in ${sql(products.map(i => i.id))}
+			AND status = 'active'
+	`;
 
 	let promo: Promo | undefined;
 	if (promoId) {
@@ -465,7 +472,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 
 	// Write a guest with the purchaser's name to the DB
 	orderDetails.forEach(i => {
-		if (i.product.type === 'ticket' && i.product.eventId && i.product.admissionTier) {
+		if (i.product.type === 'ticket') {
 			const { eventId, admissionTier } = i.product;
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {
@@ -483,7 +490,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 					}
 				})();
 			}
-		} else if (i.product.type === 'upgrade' && targetGuest && i.product.admissionTier) {
+		} else if (i.product.type === 'upgrade' && targetGuest) {
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {
 					try {
@@ -498,7 +505,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 		}
 
 		// Handle bundled tickets
-		if (i.bundledProduct?.type === 'bundle-ticket' && i.bundledProduct.eventId && i.bundledProduct.admissionTier) {
+		if (i.bundledProduct) {
 			const { eventId, admissionTier } = i.bundledProduct;
 			for (let j = 0; j < i.quantity; j++) {
 				(async () => {

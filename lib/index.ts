@@ -6,6 +6,7 @@ import cors from '@koa/cors';
 import { v4 as uuidV4 } from 'uuid';
 import log, { Logger } from './utils/log.js';
 import apiRouter from './routes/index.js';
+import { checkoutGraceMs } from './services/orders.js';
 import { syncProductAvailability } from './services/products.js';
 
 type JSONValue = string | number | boolean | null | { [x: string]: JSONValue | unknown } | JSONValue[];
@@ -198,7 +199,7 @@ app.on('error', (err, ctx) => {
 
 async function runProductAvailabilitySync() {
 	try {
-		await syncProductAvailability();
+		await syncProductAvailability(checkoutGraceMs);
 	} catch (err) {
 		log.error({ err }, 'Scheduled product availability sync failed');
 	} finally {

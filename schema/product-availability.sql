@@ -1,8 +1,0 @@
-BEGIN;
-
-ALTER TABLE products
-	ADD COLUMN IF NOT EXISTS available_from TIMESTAMP,
-	ADD COLUMN IF NOT EXISTS available_until TIMESTAMP,
-	ADD COLUMN IF NOT EXISTS next_tier_product_id UUID REFERENCES products (id);
-
-COMMIT;

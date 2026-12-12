@@ -207,17 +207,10 @@ apiRouter.post('/authenticate', async ctx => {
 	const requestBody = ctx.request.body;
 	if (!isRecordLike(requestBody)) throw ctx.throw(400);
 	if (typeof requestBody.token !== 'string') throw ctx.throw(400);
-	if (typeof requestBody.authority !== 'string') throw ctx.throw(400);
+	if (requestBody.authority !== 'google') throw ctx.throw(400, 'Unsupported authentication authority');
 
 	try {
-		let user;
-		switch (requestBody.authority) {
-			case 'google':
-				user = await authenticateGoogleUser(requestBody.token, { userAgent: ctx.get('user-agent'), ip: ctx.ip });
-				break;
-		}
-
-		return (ctx.body = user ?? null);
+		return (ctx.body = await authenticateGoogleUser(requestBody.token, { userAgent: ctx.get('user-agent'), ip: ctx.ip }));
 	} catch (e) {
 		if (isServiceError(e) && e.code === 'UNAUTHORIZED') throw ctx.throw(401);
 

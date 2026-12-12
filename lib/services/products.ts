@@ -7,8 +7,6 @@ import { sql, type JSONValue } from '../utils/db.js';
 import type { TransactionSql } from 'postgres';
 import { v4 as uuidV4 } from 'uuid';
 
-const checkoutGraceMs = 5 * 60 * 1000;
-
 class ProductsServiceError extends Error {
 	code: string;
 	context: unknown;
@@ -63,10 +61,11 @@ type ProductSchedule = Pick<Product, 'id' | 'meta' | 'availableFrom' | 'availabl
 type ScheduledProduct = ProductSchedule & {
 	eventId: string | null;
 	status: string | null;
+	type: ProductType;
 	maxQuantity: number | null;
 };
 
-const scheduledProductColumns = sql`id, event_id, status, max_quantity, meta, ${productScheduleColumns}`;
+const scheduledProductColumns = sql`id, event_id, status, type, max_quantity, meta, ${productScheduleColumns}`;
 
 function getNextTierProductId({ id, meta, nextTierProductId }: ProductSchedule): string | null {
 	const nextId = nextTierProductId ?? meta.nextTierProductId;
@@ -88,15 +87,6 @@ export function getProductAvailability({ availableFrom, availableUntil, meta }: 
 	};
 }
 
-export function isProductAvailableForCheckout(product: Pick<ScheduledProduct, 'availableFrom' | 'availableUntil' | 'meta' | 'status'>, now: number): boolean {
-	if (product.status !== 'active') return false;
-
-	const { start, end } = getProductAvailability(product);
-	if (start !== null && (start > now || (end !== null && start >= end))) return false;
-
-	return end === null || now < end + checkoutGraceMs;
-}
-
 async function hasInventory(product: ScheduledProduct, tx: TransactionSql): Promise<boolean> {
 	if (product.maxQuantity === null || product.maxQuantity <= 0) return true;
 
@@ -109,7 +99,7 @@ async function hasInventory(product: ScheduledProduct, tx: TransactionSql): Prom
 	return available;
 }
 
-export async function rollProductTier(product: ProductSchedule, trigger: 'quantity' | 'schedule'): Promise<ScheduledProduct | undefined> {
+export async function rollProductTier(product: ProductSchedule, trigger: 'quantity' | { checkoutGraceMs: number }): Promise<ScheduledProduct | undefined> {
 	const nextId = getNextTierProductId(product);
 
 	return sql.begin(async tx => {
@@ -122,19 +112,19 @@ export async function rollProductTier(product: ProductSchedule, trigger: 'quanti
 			FOR UPDATE
 		`;
 		const current = tiers.find(tier => tier.id === product.id);
-		if (!current || getNextTierProductId(current) !== nextId) return;
+		if (!current || current.type === 'bundle-ticket' || getNextTierProductId(current) !== nextId) return;
 		let next = tiers.find(tier => tier.id === nextId);
-		if (trigger === 'schedule' && next && next.eventId !== current.eventId) next = undefined;
+		if (trigger !== 'quantity' && next && next.eventId !== current.eventId) next = undefined;
 
 		const now = Date.now();
 		const { start, end } = getProductAvailability(current);
 		const ended = end !== null && end <= now;
 		if (current.status === 'archived') {
-			if (trigger === 'schedule' && ended) return next;
+			if (trigger !== 'quantity' && ended) return next;
 			return;
 		}
 
-		if (trigger === 'schedule' && current.status === 'inactive' && start !== null && start <= now) {
+		if (trigger !== 'quantity' && current.status === 'inactive' && start !== null && start <= now) {
 			if (!ended) {
 				if (await hasInventory(current, tx)) {
 					await tx`UPDATE products SET status = 'active', updated = now() WHERE id = ${current.id}`;
@@ -142,12 +132,12 @@ export async function rollProductTier(product: ProductSchedule, trigger: 'quanti
 				return;
 			}
 			// A whole window can elapse while the API is down. Advance it without granting grace.
-		} else if (current.status !== 'active' || (trigger === 'schedule' && !ended)) {
+		} else if (current.status !== 'active' || (trigger !== 'quantity' && !ended)) {
 			return;
 		}
 
 		// Move the storefront to the next tier at the cutoff while allowing existing carts to finish.
-		if (trigger === 'quantity' || current.status === 'inactive' || (end !== null && end + checkoutGraceMs <= now)) {
+		if (trigger === 'quantity' || current.status === 'inactive' || (end !== null && end + trigger.checkoutGraceMs <= now)) {
 			await tx`
 				UPDATE products
 				SET status = 'archived', updated = now()
@@ -155,7 +145,7 @@ export async function rollProductTier(product: ProductSchedule, trigger: 'quanti
 			`;
 		}
 
-		if (!next || (next.status !== 'active' && next.status !== 'inactive') || !(await hasInventory(next, tx))) return;
+		if (!next || next.type === 'bundle-ticket' || (next.status !== 'active' && next.status !== 'inactive') || !(await hasInventory(next, tx))) return;
 
 		const nextStart = getProductAvailability(next).start;
 		if (next.status === 'inactive' && (nextStart === null || nextStart <= now)) {
@@ -168,7 +158,7 @@ export async function rollProductTier(product: ProductSchedule, trigger: 'quanti
 				UPDATE events
 				SET meta = jsonb_set(meta, '{currentTicket}', to_jsonb(${next.id}::text))
 				WHERE id = ${current.eventId}
-				${trigger === 'schedule' || ended ? tx`AND (meta->>'currentTicket' IS NULL OR meta->>'currentTicket' = ${current.id})` : tx``}
+				${trigger !== 'quantity' || ended ? tx`AND (meta->>'currentTicket' IS NULL OR meta->>'currentTicket' = ${current.id})` : tx``}
 			`;
 		}
 
@@ -176,15 +166,15 @@ export async function rollProductTier(product: ProductSchedule, trigger: 'quanti
 	});
 }
 
-export async function syncProductAvailability(eventId?: string): Promise<void> {
+export async function syncProductAvailability(checkoutGraceMs: number): Promise<void> {
 	const candidates = await sql<ScheduledProduct[]>`
 		SELECT ${scheduledProductColumns}
 		FROM products
-		WHERE (
+		WHERE type <> 'bundle-ticket'
+		AND (
 			(status = 'active' AND (available_until IS NOT NULL OR meta ? 'saleEndsAt'))
 			OR (status = 'inactive' AND (available_from IS NOT NULL OR meta ? 'saleStartsAt'))
 		)
-		${eventId ? sql`AND event_id = ${eventId}` : sql``}
 	`;
 
 	const now = Date.now();
@@ -211,7 +201,7 @@ export async function syncProductAvailability(eventId?: string): Promise<void> {
 		const visited = new Set<string>();
 		while (current && !visited.has(current.id)) {
 			visited.add(current.id);
-			current = await rollProductTier(current, 'schedule');
+			current = await rollProductTier(current, { checkoutGraceMs });
 			if (current && (getProductAvailability(current).end ?? Infinity) > now) break;
 		}
 	}

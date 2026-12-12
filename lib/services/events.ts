@@ -5,7 +5,7 @@
  */
 import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
-import { getProductAvailability, syncProductAvailability } from './products.js';
+import { getProductAvailability } from './products.js';
 import type { EventCreateInput } from '../utils/validation.js';
 
 class EventsServiceError extends Error {
@@ -95,18 +95,23 @@ export async function createEvent(newEvent: EventCreateInput): Promise<Event> {
 	}
 
 	const event = {
-		...newEvent,
 		id: newEvent.id ?? uuidV4(),
 		status: 'active',
-		meta: {
-			...newEvent.meta
-		}
+		date: newEvent.date,
+		name: newEvent.name,
+		...(newEvent.openingSales !== undefined && { openingSales: newEvent.openingSales }),
+		...(newEvent.salesEnabled !== undefined && { salesEnabled: newEvent.salesEnabled }),
+		maxCapacity: newEvent.maxCapacity ?? null,
+		budget: newEvent.budget ?? null,
+		alcoholRevenue: newEvent.alcoholRevenue ?? null,
+		foodRevenue: newEvent.foodRevenue ?? null,
+		meta: sql.json({ ...newEvent.meta } as JSONValue)
 	};
 
 	try {
 		const [createdEvent] = (
 			await sql<EventRow[]>`
-			INSERT INTO events ${sql({ ...event, meta: sql.json(event.meta as JSONValue) })}
+			INSERT INTO events ${sql(event)}
 			RETURNING ${sql(eventColumns)}
 		`
 		).map(convertNumericTypeToNumbers);
@@ -174,8 +179,6 @@ type EventSettings = {
 export async function getEventSettings(id: string): Promise<EventSettings> {
 	let event: EventSettings | undefined;
 	try {
-		await syncProductAvailability(id);
-
 		[event] = await sql<EventSettings[]>`
 			SELECT
 				e.id,
