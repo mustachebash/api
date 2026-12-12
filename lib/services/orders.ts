@@ -189,10 +189,9 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 	type CheckoutProduct = Pick<Product, 'id' | 'type' | 'meta' | 'maxQuantity' | 'eventId' | 'admissionTier' | 'targetProductId' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
 		price: string;
 		status: string | null;
-		checkoutGraceUntil: Date | null;
 	};
 	const checkoutColumns = sql`
-		p.id, p.type, p.price, p.status, p.meta, p.max_quantity, p.event_id, p.admission_tier, p.target_product_id, p.checkout_grace_until,
+		p.id, p.type, p.price, p.status, p.meta, p.max_quantity, p.event_id, p.admission_tier, p.target_product_id,
 		${productScheduleColumns}
 	`;
 
@@ -202,7 +201,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 			FROM products as p
 			LEFT JOIN order_items as oi ON p.id = oi.product_id
 			WHERE p.id in ${sql(cart.map(i => i.productId))}
-				AND (p.status = 'active' OR p.checkout_grace_until > now())
+				AND p.status = 'active'
 			GROUP BY p.id
 		`
 	)
@@ -218,7 +217,7 @@ export async function createOrder({ paymentMethodNonce, deviceData, cart = [], c
 			FROM products as p
 			WHERE p.type = 'bundle-ticket'
 				AND p.target_product_id in ${sql(products.map(i => i.id))}
-				AND (p.status = 'active' OR p.checkout_grace_until > now())
+				AND p.status = 'active'
 		`
 	).filter(product => isProductAvailableForCheckout(product, checkoutTime));
 

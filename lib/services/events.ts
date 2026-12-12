@@ -217,7 +217,8 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
 
-	// Older storefronts read the sale window from product metadata.
+	// Older storefronts read the sale window from metadata and hide archived products.
+	const now = Date.now();
 	event.products = event.products.map(product => {
 		const { start, end } = getProductAvailability({
 			availableFrom: product.availableFrom === null ? null : new Date(product.availableFrom),
@@ -226,6 +227,7 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 		});
 		return {
 			...product,
+			status: product.status === 'active' && end !== null && end <= now ? 'archived' : product.status,
 			meta: {
 				...product.meta,
 				...(start !== null && { saleStartsAt: new Date(start).toISOString() }),
