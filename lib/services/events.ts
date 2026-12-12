@@ -3,8 +3,10 @@
  * Handles all event actions
  * @type {Object}
  */
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
+import { getProductAvailability } from './products.js';
+import type { EventCreateInput } from '../utils/validation.js';
 
 class EventsServiceError extends Error {
 	code: string;
@@ -85,7 +87,7 @@ export async function getEvent(id: string): Promise<Event> {
 	return event;
 }
 
-export async function createEvent(newEvent: Record<string, unknown>): Promise<Event> {
+export async function createEvent(newEvent: EventCreateInput): Promise<Event> {
 	for (const u in newEvent) {
 		// Fields whitelist
 		if (!['id', 'date', 'name', 'openingSales', 'salesEnabled', 'maxCapacity', 'alcoholRevenue', 'foodRevenue', 'status', 'budget', 'meta'].includes(u))
@@ -97,15 +99,13 @@ export async function createEvent(newEvent: Record<string, unknown>): Promise<Ev
 		status: 'active',
 		date: newEvent.date,
 		name: newEvent.name,
-		openingSales: newEvent.openingSales,
-		salesEnabled: newEvent.salesEnabled,
-		maxCapacity: newEvent.maxCapacity,
-		budget: newEvent.budget,
-		alcoholRevenue: newEvent.alcoholRevenue,
-		foodRevenue: newEvent.foodRevenue,
-		meta: {
-			...(newEvent.meta as Record<string, unknown>)
-		}
+		...(newEvent.openingSales !== undefined && { openingSales: newEvent.openingSales }),
+		...(newEvent.salesEnabled !== undefined && { salesEnabled: newEvent.salesEnabled }),
+		maxCapacity: newEvent.maxCapacity ?? null,
+		budget: newEvent.budget ?? null,
+		alcoholRevenue: newEvent.alcoholRevenue ?? null,
+		foodRevenue: newEvent.foodRevenue ?? null,
+		meta: sql.json({ ...newEvent.meta } as JSONValue)
 	};
 
 	try {
@@ -159,6 +159,9 @@ type EventSettingsProduct = {
 	eventId: string;
 	admissionTier: string;
 	type: string;
+	availableFrom: string | null;
+	availableUntil: string | null;
+	nextTierProductId: string | null;
 	meta: Record<string, unknown>;
 };
 
@@ -195,6 +198,9 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 							'eventId', p.event_id,
 							'admissionTier', p.admission_tier,
 							'type', p.type,
+							'availableFrom', p.available_from AT TIME ZONE 'UTC',
+							'availableUntil', p.available_until AT TIME ZONE 'UTC',
+							'nextTierProductId', p.next_tier_product_id,
 							'meta', p.meta
 						)
 					) FILTER (WHERE p.id IS NOT NULL),
@@ -214,6 +220,25 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
 
+	// Older storefronts read the sale window from metadata and hide archived products.
+	const now = Date.now();
+	event.products = event.products.map(product => {
+		const { start, end } = getProductAvailability({
+			availableFrom: product.availableFrom === null ? null : new Date(product.availableFrom),
+			availableUntil: product.availableUntil === null ? null : new Date(product.availableUntil),
+			meta: product.meta
+		});
+		return {
+			...product,
+			status: product.status === 'active' && end !== null && end <= now ? 'archived' : product.status,
+			meta: {
+				...product.meta,
+				...(start !== null && { saleStartsAt: new Date(start).toISOString() }),
+				...(end !== null && { saleEndsAt: new Date(end).toISOString() }),
+				...(product.nextTierProductId !== null && { nextTierProductId: product.nextTierProductId })
+			}
+		};
+	});
 	return event;
 }
 

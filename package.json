@@ -38,6 +38,7 @@
 		"@types/koa__cors": "^5.0.0",
 		"@types/koa__router": "^12.0.4",
 		"@types/koa-bodyparser": "^4.3.12",
+		"@types/mailgun-js": "^0.22.19",
 		"@types/node": "^22.15.1",
 		"@types/uuid": "^10.0.0",
 		"chalk": "^5.4.1",

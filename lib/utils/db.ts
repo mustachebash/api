@@ -6,6 +6,8 @@
 import postgres from 'postgres';
 import { postgres as pgConfig } from '../config.js';
 
+export type JSONValue = postgres.JSONValue;
+
 export const sql = postgres({
 	host: pgConfig.host,
 	port: pgConfig.port ? Number(pgConfig.port) : 5432,

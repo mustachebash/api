@@ -3,7 +3,7 @@
  * Handles all customer actions
  * @type {Object}
  */
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 import { v4 as uuidV4 } from 'uuid';
 
 export class CustomerServiceError extends Error {
@@ -57,7 +57,7 @@ export async function createCustomer({ firstName, lastName, email, meta }: Custo
 
 	try {
 		const [createdCustomer] = await sql<Customer[]>`
-			INSERT INTO customers ${sql(customer)}
+			INSERT INTO customers ${sql({ ...customer, meta: sql.json(customer.meta as JSONValue) })}
 			RETURNING ${sql(customerColumns)}
 		`;
 

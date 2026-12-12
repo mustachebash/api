@@ -5,7 +5,7 @@
  */
 import crypto from 'crypto';
 import { v4 as uuidV4 } from 'uuid';
-import { sql } from '../utils/db.js';
+import { sql, type JSONValue } from '../utils/db.js';
 
 class GuestsServiceError extends Error {
 	code: string;
@@ -72,7 +72,7 @@ export async function createGuest({ firstName, lastName, createdReason, orderId 
 
 	try {
 		const [createdGuest] = await sql<Guest[]>`
-			INSERT INTO guests ${sql(guest)}
+			INSERT INTO guests ${sql({ ...guest, meta: sql.json(guest.meta as JSONValue) })}
 			RETURNING ${sql(guestColumns)}
 		`;
 

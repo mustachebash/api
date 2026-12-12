@@ -2,6 +2,7 @@
  * Validation utilities for request body validation
  * Returns typed data on success, error messages on failure
  */
+import { validate as isUuid } from 'uuid';
 import { isRecordLike } from './type-guards.js';
 import type { GuestInput } from '../services/guests.js';
 import type { OrderInput } from '../services/orders.js';
@@ -88,6 +89,9 @@ export type ProductCreateInput = {
 	admissionTier?: string;
 	targetProductId?: string;
 	promo?: boolean;
+	availableFrom?: Date | null;
+	availableUntil?: Date | null;
+	nextTierProductId?: string | null;
 	meta: Record<string, unknown>;
 };
 
@@ -97,6 +101,9 @@ export type ProductUpdateInput = {
 	description?: string;
 	status?: string;
 	maxQuantity?: number | null;
+	availableFrom?: Date | null;
+	availableUntil?: Date | null;
+	nextTierProductId?: string | null;
 	meta?: Record<string, unknown>;
 };
 
@@ -361,6 +368,35 @@ function isProductType(value: unknown): value is ProductType {
 	return isString(value) && validProductTypes.includes(value as ProductType);
 }
 
+function validateProductSchedule(body: Record<string, unknown>): ValidationResult<Pick<ProductUpdateInput, 'availableFrom' | 'availableUntil' | 'nextTierProductId'>> {
+	const data: Pick<ProductUpdateInput, 'availableFrom' | 'availableUntil' | 'nextTierProductId'> = {};
+	for (const field of ['availableFrom', 'availableUntil'] as const) {
+		const value = body[field];
+		if (value === undefined) continue;
+		if (value === null) {
+			data[field] = null;
+			continue;
+		}
+
+		if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value) || !Number.isFinite(Date.parse(value))) {
+			return { valid: false, error: `${field} must be an ISO 8601 timestamp with a timezone or null` };
+		}
+		data[field] = new Date(value);
+	}
+
+	if (data.availableFrom && data.availableUntil && data.availableFrom >= data.availableUntil) {
+		return { valid: false, error: 'availableFrom must be before availableUntil' };
+	}
+
+	if (body.nextTierProductId !== undefined) {
+		if (body.nextTierProductId !== null && (typeof body.nextTierProductId !== 'string' || !isUuid(body.nextTierProductId))) {
+			return { valid: false, error: 'nextTierProductId must be a UUID or null' };
+		}
+		data.nextTierProductId = body.nextTierProductId;
+	}
+	return { valid: true, data };
+}
+
 export function validateProductCreate(body: unknown): ValidationResult<ProductCreateInput> {
 	if (!isRecordLike(body)) {
 		return { valid: false, error: 'Request body must be an object' };
@@ -442,7 +478,8 @@ export function validateProductCreate(body: unknown): ValidationResult<ProductCr
 		data.meta = body.meta as Record<string, unknown>;
 	}
 
-	return { valid: true, data };
+	const schedule = validateProductSchedule(body);
+	return schedule.valid ? { valid: true, data: { ...data, ...schedule.data } } : schedule;
 }
 
 export function validateProductUpdate(body: unknown): ValidationResult<ProductUpdateInput> {
@@ -494,7 +531,8 @@ export function validateProductUpdate(body: unknown): ValidationResult<ProductUp
 		data.meta = body.meta as Record<string, unknown>;
 	}
 
-	return { valid: true, data };
+	const schedule = validateProductSchedule(body);
+	return schedule.valid ? { valid: true, data: { ...data, ...schedule.data } } : schedule;
 }
 
 // ============================================================================
