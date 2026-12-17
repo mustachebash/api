@@ -180,9 +180,7 @@ in that code):
   (`JWT_TICKET_SECRET`, in ticket QR codes).
 - Roles, most to least privileged: `root`, `god`, `admin`, `write`, `read`,
   `doorman`. `requiresPermission(x)` passes for `x` and anything above it.
-- Every staff route needs `authorizeUser`. Every route that creates, changes,
-  refunds, transfers or deletes also needs `requiresPermission` with at least
-  `write`, or `admin` for events, customers and anything that touches money.
+- Every staff route needs `authorizeUser`.
 - Public routes (no auth) must be deliberate and listed in the PR. Today they
   are: `GET /event-settings/:eventId`, `GET /promos/:id`, `POST /orders`,
   `GET /mytickets`, `POST /mytickets/transfers`,
