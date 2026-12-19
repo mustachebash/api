@@ -2,7 +2,7 @@ import Router from '@koa/router';
 import { authorizeUser, requiresPermission } from '../middleware/auth.js';
 import { getOrderTickets, transferTickets } from '../services/tickets.js';
 import { createOrder, getOrders, getOrder, getOrderTransfers, refundOrder, generateOrderToken } from '../services/orders.js';
-import { sendReceipt, upsertEmailSubscriber, sendTransfereeConfirmation, sendUpgradeReceipt } from '../services/email.js';
+import { formatRecipient, sendReceipt, upsertEmailSubscriber, sendTransfereeConfirmation, sendUpgradeReceipt } from '../services/email.js';
 import { getTransactions } from '../services/transactions.js';
 import { isRecordLike, isServiceError } from '../utils/type-guards.js';
 import { validateOrderCreate, validateTransferTickets } from '../utils/validation.js';
@@ -150,6 +150,8 @@ ordersRouter
 	.post('/:id/transfers', authorizeUser, requiresPermission('write'), async ctx => {
 		const validation = validateTransferTickets(ctx.request.body);
 		if (!validation.valid) throw ctx.throw(400, validation.error, { expose: false });
+		const { transferee: t } = validation.data;
+		if (!formatRecipient(t.firstName, t.lastName, t.email)) throw ctx.throw(400, 'Invalid transferee email', { expose: false });
 
 		try {
 			const { transferee, order } = await transferTickets(ctx.params.id, validation.data),
@@ -176,6 +178,8 @@ ordersRouter
 		} catch (e) {
 			if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400, e, { expose: false });
 			if (isServiceError(e) && e.code === 'NOT_FOUND') throw ctx.throw(404);
+			if (isServiceError(e) && e.code === 'CONFLICT') throw ctx.throw(409, 'Only active tickets can be transferred');
+			if (isServiceError(e) && e.code === 'NOT_PERMITTED') throw ctx.throw(403);
 
 			if (e instanceof Error) throw ctx.throw(e);
 			throw e;
