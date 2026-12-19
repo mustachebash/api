@@ -1,4 +1,4 @@
-ARG NODE_VERSION=23.6-alpine3.20
+ARG NODE_VERSION=24.22.1-alpine3.23
 
 # Base
 FROM node:${NODE_VERSION} AS base
