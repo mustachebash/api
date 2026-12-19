@@ -7,7 +7,7 @@ import { authorizeUser, requiresPermission } from '../middleware/auth.js';
 import { authenticateGoogleUser, refreshAccessToken } from '../services/auth.js';
 import { getEventSettings } from '../services/events.js';
 import { generateOrderToken, validateOrderToken } from '../services/orders.js';
-import { checkInWithTicket, getCustomerActiveTicketsByOrderId, getCustomerActiveAccommodationsByOrderId, inspectTicket, transferTickets } from '../services/tickets.js';
+import { checkInWithTicket, getCustomerActiveTicketsByOrderId, getCustomerActiveAccommodationsByOrderId, inspectTicket, ordersBelongToTokenCustomer, transferTickets } from '../services/tickets.js';
 import customersRouter from './customers.js';
 import ordersRouter from './orders.js';
 import transactionsRouter from './transactions.js';
@@ -18,7 +18,7 @@ import promosRouter from './promos.js';
 import guestsRouter from './guests.js';
 import usersRouter from './users.js';
 import { getCustomer } from '../services/customers.js';
-import { sendTransfereeConfirmation, upsertEmailSubscriber } from '../services/email.js';
+import { formatRecipient, sendTransfereeConfirmation, upsertEmailSubscriber } from '../services/email.js';
 import { AppContext } from '../index.js';
 
 const apiRouter = new Router<AppContext['state'], AppContext>();
@@ -97,14 +97,23 @@ apiRouter
 		if (!ctx.request.body.orderToken || typeof ctx.request.body.orderToken !== 'string') throw ctx.throw(400);
 
 		// Use the order token as authorization
-		validateOrderToken(ctx.request.body.orderToken);
+		const { sub: tokenOrderId } = validateOrderToken(ctx.request.body.orderToken);
 
-		if (!Array.isArray(ctx.request.body.tickets)) throw ctx.throw(400);
-		if (!isRecordLike(ctx.request.body.transferee)) throw ctx.throw(400);
+		const { tickets: rawTickets, transferee: rawTransferee } = ctx.request.body;
+		if (!Array.isArray(rawTickets) || !rawTickets.length) throw ctx.throw(400);
+		if (!rawTickets.every(t => isRecordLike(t) && typeof t.orderId === 'string' && typeof t.id === 'string')) throw ctx.throw(400);
+		if (!isRecordLike(rawTransferee)) throw ctx.throw(400);
+		if (!['email', 'firstName', 'lastName'].every(k => typeof rawTransferee[k] === 'string' && (rawTransferee[k] as string).trim() !== '')) throw ctx.throw(400);
 
-		const selectedTickets = ctx.request.body.tickets as Array<{ orderId: string; id: string }>,
-			transferee = ctx.request.body.transferee as { email: string; firstName: string; lastName: string },
+		const selectedTickets = rawTickets as Array<{ orderId: string; id: string }>,
+			transferee = rawTransferee as { email: string; firstName: string; lastName: string },
 			orderIds = new Set<string>(selectedTickets.map(ticket => ticket.orderId));
+
+		// One plain email address only, so a transfer can't fan out to extra recipients
+		if (!formatRecipient(transferee.firstName, transferee.lastName, transferee.email)) throw ctx.throw(400);
+
+		// The token only grants access to its own customer's orders
+		if (!(await ordersBelongToTokenCustomer(tokenOrderId, [...orderIds]))) throw ctx.throw(403);
 
 		const newOrderTokens: string[] = [],
 			parentOrderIds: string[] = [];
@@ -123,6 +132,8 @@ apiRouter
 			} catch (e) {
 				if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400, e, { expose: false });
 				if (isServiceError(e) && e.code === 'NOT_FOUND') throw ctx.throw(404);
+				if (isServiceError(e) && e.code === 'CONFLICT') throw ctx.throw(409, 'Only active tickets can be transferred');
+				if (isServiceError(e) && e.code === 'NOT_PERMITTED') throw ctx.throw(403);
 
 				if (e instanceof Error) throw ctx.throw(e);
 				throw e;
