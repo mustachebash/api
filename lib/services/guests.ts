@@ -5,6 +5,7 @@
  */
 import crypto from 'crypto';
 import { v4 as uuidV4 } from 'uuid';
+import type { Sql } from 'postgres';
 import { sql, type JSONValue } from '../utils/db.js';
 
 class GuestsServiceError extends Error {
@@ -52,7 +53,7 @@ export type GuestInput = {
 	meta?: Record<string, unknown>;
 };
 
-export async function createGuest({ firstName, lastName, createdReason, orderId = null, createdBy = null, eventId, admissionTier, meta }: GuestInput): Promise<Guest> {
+export async function createGuest({ firstName, lastName, createdReason, orderId = null, createdBy = null, eventId, admissionTier, meta }: GuestInput, db: Sql = sql): Promise<Guest> {
 	if (!firstName || !lastName || !eventId || !admissionTier || !createdReason || (orderId === null && createdReason === 'purchase')) throw new GuestsServiceError('Missing guest data', 'INVALID');
 
 	const guest = {
@@ -71,8 +72,8 @@ export async function createGuest({ firstName, lastName, createdReason, orderId 
 	};
 
 	try {
-		const [createdGuest] = await sql<Guest[]>`
-			INSERT INTO guests ${sql({ ...guest, meta: sql.json(guest.meta as JSONValue) })}
+		const [createdGuest] = await db<Guest[]>`
+			INSERT INTO guests ${db({ ...guest, meta: db.json(guest.meta as JSONValue) })}
 			RETURNING ${sql(guestColumns)}
 		`;
 

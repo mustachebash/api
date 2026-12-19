@@ -5,7 +5,6 @@
  */
 import { v4 as uuidV4 } from 'uuid';
 import { createGuest } from '../services/guests.js';
-import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
 
 export class TicketsServiceError extends Error {
@@ -290,126 +289,138 @@ export async function transferTickets(
 	if (!transferee) throw new TicketsServiceError('No transferee specified', 'INVALID');
 	if (!guestIds?.length) throw new TicketsServiceError('No tickets specified', 'INVALID');
 
-	let order;
+	const uniqueGuestIds = [...new Set(guestIds)];
+
+	// Everything happens in one transaction: the guest rows are locked, so two concurrent
+	// transfers of the same ticket can't both succeed, and a failure part way through rolls back
 	try {
-		[order] = await sql`
-			SELECT *
-			FROM orders
-			WHERE id = ${orderId}
-		`;
-	} catch (e) {
-		throw new TicketsServiceError('Could not query orders', 'UNKNOWN', e);
-	}
-
-	if (!order) throw new TicketsServiceError('Order not found', 'NOT_FOUND');
-	if (order.status === 'canceled') throw new TicketsServiceError('Cannot transfer this order', 'NOT_PERMITTED');
-
-	let originalGuests;
-	try {
-		originalGuests = await sql`
-			SELECT *
-			FROM guests
-			WHERE order_id = ${orderId}
-			AND id IN ${sql(guestIds)}
-		`;
-	} catch (e) {
-		throw new TicketsServiceError('Could not query guests for order', 'UNKNOWN', e);
-	}
-
-	if (!originalGuests.length) throw new TicketsServiceError('Guests not found', 'NOT_FOUND');
-	if (originalGuests.some(g => g.status === 'archived')) throw new TicketsServiceError('Cannot transfer archived guests', 'NOT_PERMITTED');
-
-	// Find or insert a customer record for the transferee
-	const normalizedEmail = transferee.email.toLowerCase().trim();
-	let dbCustomer;
-	try {
-		[dbCustomer] = await sql`
-			SELECT *
-			FROM customers
-			WHERE email = ${normalizedEmail}
-		`;
-
-		if (!dbCustomer) {
-			const newCustomer = {
-				id: uuidV4(),
-				firstName: transferee.firstName.trim(),
-				lastName: transferee.lastName.trim(),
-				email: normalizedEmail
-			};
-
-			[dbCustomer] = await sql`
-				INSERT INTO customers ${sql(newCustomer)}
-				RETURNING *
+		return await sql.begin(async tx => {
+			const [order] = await tx`
+				SELECT *
+				FROM orders
+				WHERE id = ${orderId}
+				FOR UPDATE
 			`;
-		}
-	} catch (e) {
-		throw new TicketsServiceError('Could not query or insert customer', 'UNKNOWN', e);
-	}
 
-	// Create a new order for 0 dollars, create guests and tickets
-	// Package the order object
-	const transfereeOrderId = uuidV4(),
-		transfereeOrder = {
-			id: transfereeOrderId,
-			parentOrderId: order.id,
-			status: 'complete',
-			amount: 0, // 0 dollar amount because no money was collected
-			customerId: dbCustomer.id
-		};
+			if (!order) throw new TicketsServiceError('Order not found', 'NOT_FOUND');
+			if (order.status === 'canceled') throw new TicketsServiceError('Cannot transfer this order', 'NOT_PERMITTED');
 
-	// Write the order to the DB
-	try {
-		await sql`
-			INSERT INTO orders ${sql(transfereeOrder)}
-		`;
-	} catch (e) {
-		throw new TicketsServiceError('Could not insert transfer order', 'UNKNOWN', e);
-	}
+			const originalGuests = await tx`
+				SELECT *
+				FROM guests
+				WHERE order_id = ${orderId}
+				AND id IN ${tx(uniqueGuestIds)}
+				ORDER BY id
+				FOR UPDATE
+			`;
 
-	// Duplicate all original guests but with the transferee's name and id to the DB
-	originalGuests.forEach((g, j) => {
-		(async () => {
-			try {
-				await createGuest({
-					firstName: dbCustomer.firstName,
-					lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
-					createdReason: 'transfer',
-					eventId: g.eventId,
-					orderId: transfereeOrderId,
-					admissionTier: g.admissionTier
-				});
-			} catch (e) {
-				log.error(e, 'Error creating guest');
+			if (originalGuests.length !== uniqueGuestIds.length) throw new TicketsServiceError('Guests not found', 'NOT_FOUND');
+			// Only tickets that haven't been used or transferred yet can move to someone else
+			if (originalGuests.some(g => g.status !== 'active')) throw new TicketsServiceError('Only active tickets can be transferred', 'CONFLICT');
+
+			// Find or insert a customer record for the transferee
+			const normalizedEmail = transferee.email.toLowerCase().trim();
+			let [dbCustomer] = await tx`
+				SELECT *
+				FROM customers
+				WHERE email = ${normalizedEmail}
+			`;
+
+			if (!dbCustomer) {
+				const newCustomer = {
+					id: uuidV4(),
+					firstName: transferee.firstName.trim(),
+					lastName: transferee.lastName.trim(),
+					email: normalizedEmail
+				};
+
+				[dbCustomer] = await tx`
+					INSERT INTO customers ${tx(newCustomer)}
+					RETURNING *
+				`;
 			}
-		})();
-	});
 
-	// Mark the order as transferred in our system, disable the guests
-	try {
-		await Promise.all([
-			sql`
+			// Create a new order for 0 dollars, create guests and tickets
+			const transfereeOrderId = uuidV4(),
+				transfereeOrder = {
+					id: transfereeOrderId,
+					parentOrderId: order.id,
+					status: 'complete',
+					amount: 0, // 0 dollar amount because no money was collected
+					customerId: dbCustomer.id
+				};
+
+			await tx`
+				INSERT INTO orders ${tx(transfereeOrder)}
+			`;
+
+			// Mark the order as transferred in our system, disable the original guests
+			await tx`
 				UPDATE orders
 				SET
 					status = 'transferred'
 				WHERE id = ${orderId}
-			`,
-			sql`
+			`;
+			await tx`
 				UPDATE guests
 				SET
 					status = 'archived',
 					updated = now()
 				WHERE order_id = ${orderId}
-				AND id IN ${sql(guestIds)}
-			`
-		]);
-	} catch (e) {
-		throw new TicketsServiceError('Order or guest updating failed', 'UNKNOWN', e);
-	}
+				AND id IN ${tx(uniqueGuestIds)}
+			`;
 
-	return {
-		transferee: dbCustomer,
-		order: transfereeOrder
-	};
+			// Duplicate all original guests but with the transferee's name and id
+			for (const [j, g] of originalGuests.entries()) {
+				await createGuest(
+					{
+						firstName: dbCustomer.firstName,
+						lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
+						createdReason: 'transfer',
+						eventId: g.eventId,
+						orderId: transfereeOrderId,
+						admissionTier: g.admissionTier
+					},
+					tx
+				);
+			}
+
+			return {
+				transferee: dbCustomer,
+				order: transfereeOrder
+			};
+		});
+	} catch (e) {
+		if (e instanceof TicketsServiceError) throw e;
+
+		throw new TicketsServiceError('Could not transfer tickets', 'UNKNOWN', e);
+	}
+}
+
+/**
+ * True when every order in `orderIds` belongs to the same customer as `tokenOrderId`.
+ * The tickets page lists all of a customer's orders, so this is the scope an order token grants.
+ */
+export async function ordersBelongToTokenCustomer(tokenOrderId: string, orderIds: string[]): Promise<boolean> {
+	const uniqueOrderIds = [...new Set(orderIds)];
+	if (!uniqueOrderIds.length) return false;
+
+	try {
+		const [{ count }] = await sql`
+			SELECT count(*)::int as count
+			FROM orders
+			WHERE id IN ${sql(uniqueOrderIds)}
+			AND customer_id = (
+				SELECT customer_id
+				FROM orders
+				WHERE id = ${tokenOrderId}
+			)
+		`;
+
+		return count === uniqueOrderIds.length;
+	} catch (e) {
+		throw new TicketsServiceError('Could not query orders', 'UNKNOWN', e);
+	}
 }
 
 export async function inspectTicket(ticketToken: string): Promise<TicketInspection> {

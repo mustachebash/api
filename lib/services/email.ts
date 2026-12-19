@@ -15,6 +15,34 @@ const mailchimp = new MailChimpClient(config.mailchimp.apiKey!),
 	md5 = (string: string) => crypto.createHash('md5').update(string).digest('hex');
 
 /**
+ * Escape user-supplied text before it is interpolated into email HTML
+ */
+export function escapeHtml(value: string): string {
+	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Exactly one plain address: no whitespace, commas, angle brackets or quotes
+const SINGLE_EMAIL_PATTERN = /^[^\s@<>,;:"()[\]\\]+@[^\s@<>,;:"()[\]\\]+\.[^\s@<>,;:"()[\]\\]+$/;
+
+/**
+ * Build a single recipient (`"First Last" <email>`) from user-supplied values.
+ * Returns null when the email is not exactly one plain address, so nothing is sent.
+ */
+export function formatRecipient(firstName: string, lastName: string, email: string): string | null {
+	const address = email.trim();
+	if (!SINGLE_EMAIL_PATTERN.test(address)) return null;
+
+	// Strip control characters and anything that could break out of the quoted display name
+	const displayName = `${firstName} ${lastName}`
+		// eslint-disable-next-line no-control-regex
+		.replace(/[\u0000-\u001f\u007f"\\<>]/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+
+	return displayName ? `"${displayName}" <${address}>` : address;
+}
+
+/**
  * This will upsert a member into a list with first and last names, subscribe by default (but leave existing statuses in place)
  * then apply all tags listed
  * @param  {string}  listId    Mailchimp list id
@@ -50,11 +78,18 @@ export async function upsertEmailSubscriber(listId: string, { email, firstName, 
 }
 
 export function sendReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, confirmation: string, orderId: string, orderToken: string, amount: number) {
+	const to = formatRecipient(guestFirstName, guestLastName, guestEmail);
+	if (!to) {
+		log.warn({ guestEmail }, 'Invalid recipient, email not sent');
+		return;
+	}
+	const htmlFirstName = escapeHtml(guestFirstName);
+
 	mailgun
 		.messages()
 		.send({
 			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to: guestFirstName + ' ' + guestLastName + ' <' + guestEmail + '> ',
+			to,
 			subject: 'Your Tickets & Confirmation For Mustache Bash 2027',
 			html: `
 <!doctype html>
@@ -156,7 +191,7 @@ table[class=body] .article {
 										</tr>
 										<tr>
 											<td style="font-family: sans-serif; font-size: 14px; vertical-align: top;" valign="top">
-												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${guestFirstName}! Thanks for ordering a Bash Pass. See details below!</p>
+												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${htmlFirstName}! Thanks for ordering a Bash Pass. See details below!</p>
 												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">
 														<strong>Confirmation Number:</strong> ${confirmation}<br>
 														<strong>Order Number:</strong> ${orderId.slice(0, 8)}<br>
@@ -208,11 +243,18 @@ table[class=body] .article {
 }
 
 export function sendUpgradeReceipt(customerFirstName: string, customerLastName: string, customerEmail: string, confirmation: string, orderId: string, amount: number) {
+	const to = formatRecipient(customerFirstName, customerLastName, customerEmail);
+	if (!to) {
+		log.warn({ customerEmail }, 'Invalid recipient, email not sent');
+		return;
+	}
+	const htmlFirstName = escapeHtml(customerFirstName);
+
 	mailgun
 		.messages()
 		.send({
 			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to: customerFirstName + ' ' + customerLastName + ' <' + customerEmail + '> ',
+			to,
 			subject: 'Your VIP Upgrade Confirmation For Mustache Bash 2027',
 			html: `
 <!doctype html>
@@ -314,7 +356,7 @@ table[class=body] .article {
 										</tr>
 										<tr>
 											<td style="font-family: sans-serif; font-size: 14px; vertical-align: top;" valign="top">
-												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${customerFirstName}! Thanks for upgrading your Bash Pass. See details below!</p>
+												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${htmlFirstName}! Thanks for upgrading your Bash Pass. See details below!</p>
 												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">
 														<strong>Confirmation Number:</strong> ${confirmation}<br>
 														<strong>Order Number:</strong> ${orderId.slice(0, 8)}<br>
@@ -364,11 +406,18 @@ table[class=body] .article {
 }
 
 export function sendCompReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, orderToken: string) {
+	const to = formatRecipient(guestFirstName, guestLastName, guestEmail);
+	if (!to) {
+		log.warn({ guestEmail }, 'Invalid recipient, email not sent');
+		return;
+	}
+	const htmlFirstName = escapeHtml(guestFirstName);
+
 	mailgun
 		.messages()
 		.send({
 			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to: guestFirstName + ' ' + guestLastName + ' <' + guestEmail + '> ',
+			to,
 			subject: 'Your Complimentary Ticket(s) for Mustache Bash',
 			html: `
 <!doctype html>
@@ -470,7 +519,7 @@ table[class=body] .article {
 										</tr>
 										<tr>
 											<td style="font-family: sans-serif; font-size: 14px; vertical-align: top;" valign="top">
-												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${guestFirstName}! You've received a complimentary ticket to the Mustache Bash. See details below!</p>
+												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${htmlFirstName}! You've received a complimentary ticket to the Mustache Bash. See details below!</p>
 												<p style="font-family: sans-serif; font-size: 24px; font-weight: normal; margin: 0; margin-bottom: 15px;">
 														<strong><a style="color: #0e2245;" href="https://mustachebash.com/my-tickets?t=${orderToken}">VIEW TICKETS</a></strong>
 												</p>
@@ -517,11 +566,18 @@ table[class=body] .article {
 }
 
 export function sendTransfereeConfirmation(transfereeFirstName: string, transfereeLastName: string, transfereeEmail: string, parentOrderId: string, orderToken: string) {
+	const to = formatRecipient(transfereeFirstName, transfereeLastName, transfereeEmail);
+	if (!to) {
+		log.warn({ transfereeEmail }, 'Invalid recipient, email not sent');
+		return;
+	}
+	const htmlFirstName = escapeHtml(transfereeFirstName);
+
 	mailgun
 		.messages()
 		.send({
 			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to: transfereeFirstName + ' ' + transfereeLastName + ' <' + transfereeEmail + '> ',
+			to,
 			subject: 'Your Tickets & Transfer Confirmation For San Diego Mustache Bash 2027',
 			html: `
 <!doctype html>
@@ -623,7 +679,7 @@ table[class=body] .article {
 										</tr>
 										<tr>
 											<td style="font-family: sans-serif; font-size: 14px; vertical-align: top;" valign="top">
-												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${transfereeFirstName}! You've been transferred a Bash Pass. See details below!</p>
+												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">Hi ${htmlFirstName}! You've been transferred a Bash Pass. See details below!</p>
 												<p style="font-family: sans-serif; font-size: 14px; font-weight: normal; margin: 0; margin-bottom: 15px;">
 														<strong>Transfer Confirmation Number:</strong> ${parentOrderId.substring(0, 8)}<br>
 												</p>
