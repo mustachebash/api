@@ -4,8 +4,8 @@
  * @type {Object}
  */
 import { v4 as uuidV4 } from 'uuid';
-import { createGuest } from '../services/guests.js';
-import { sql } from '../utils/db.js';
+import { buildGuestRecord } from '../services/guests.js';
+import { sql, type JSONValue } from '../utils/db.js';
 
 export class TicketsServiceError extends Error {
 	code: string;
@@ -371,19 +371,22 @@ export async function transferTickets(
 			`;
 
 			// Duplicate all original guests but with the transferee's name and id
-			for (const [j, g] of originalGuests.entries()) {
-				await createGuest(
-					{
-						firstName: dbCustomer.firstName,
-						lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
-						createdReason: 'transfer',
-						eventId: g.eventId,
-						orderId: transfereeOrderId,
-						admissionTier: g.admissionTier
-					},
-					tx
-				);
-			}
+			const transfereeGuests = originalGuests.map((g, j) => {
+				const guest = buildGuestRecord({
+					firstName: dbCustomer.firstName,
+					lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
+					createdReason: 'transfer',
+					eventId: g.eventId,
+					orderId: transfereeOrderId,
+					admissionTier: g.admissionTier
+				});
+
+				return { ...guest, meta: tx.json(guest.meta as JSONValue) };
+			});
+
+			await tx`
+				INSERT INTO guests ${tx(transfereeGuests)}
+			`;
 
 			return {
 				transferee: dbCustomer,
