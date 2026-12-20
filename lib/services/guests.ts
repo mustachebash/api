@@ -5,7 +5,6 @@
  */
 import crypto from 'crypto';
 import { v4 as uuidV4 } from 'uuid';
-import type { Sql } from 'postgres';
 import { sql, type JSONValue } from '../utils/db.js';
 
 class GuestsServiceError extends Error {
@@ -53,10 +52,13 @@ export type GuestInput = {
 	meta?: Record<string, unknown>;
 };
 
-export async function createGuest({ firstName, lastName, createdReason, orderId = null, createdBy = null, eventId, admissionTier, meta }: GuestInput, db: Sql = sql): Promise<Guest> {
+/**
+ * Validate guest input and build the row to insert (new id and ticket seed), without writing it
+ */
+export function buildGuestRecord({ firstName, lastName, createdReason, orderId = null, createdBy = null, eventId, admissionTier, meta }: GuestInput) {
 	if (!firstName || !lastName || !eventId || !admissionTier || !createdReason || (orderId === null && createdReason === 'purchase')) throw new GuestsServiceError('Missing guest data', 'INVALID');
 
-	const guest = {
+	return {
 		id: uuidV4(),
 		firstName: firstName.trim(),
 		lastName: lastName.trim(),
@@ -70,10 +72,14 @@ export async function createGuest({ firstName, lastName, createdReason, orderId 
 			...meta
 		}
 	};
+}
+
+export async function createGuest(input: GuestInput): Promise<Guest> {
+	const guest = buildGuestRecord(input);
 
 	try {
-		const [createdGuest] = await db<Guest[]>`
-			INSERT INTO guests ${db({ ...guest, meta: db.json(guest.meta as JSONValue) })}
+		const [createdGuest] = await sql<Guest[]>`
+			INSERT INTO guests ${sql({ ...guest, meta: sql.json(guest.meta as JSONValue) })}
 			RETURNING ${sql(guestColumns)}
 		`;
 
