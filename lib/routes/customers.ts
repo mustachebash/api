@@ -1,8 +1,8 @@
+import { validated, resourceId, created } from './shared.js';
 import Router from '@koa/router';
-import { AppContext } from '../index.js';
+import type { AppContext } from '../app.js';
 import { authorizeUser, requiresPermission } from '../middleware/auth.js';
-import { createCustomer, getCustomers, getCustomer, updateCustomer } from '../services/customers.js';
-import { isServiceError } from '../utils/type-guards.js';
+import { createCustomer, getCustomers, getCustomer } from '../services/customers.js';
 import { validateCustomerCreate } from '../utils/validation.js';
 
 const customersRouter = new Router<AppContext['state'], AppContext>({
@@ -11,59 +11,24 @@ const customersRouter = new Router<AppContext['state'], AppContext>({
 
 customersRouter
 	.get('/', authorizeUser, async ctx => {
-		try {
-			const customers = await getCustomers(ctx.query);
-
-			return (ctx.body = customers);
-		} catch (e) {
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await getCustomers();
 	})
 	.post('/', authorizeUser, requiresPermission('admin'), async ctx => {
-		const validation = validateCustomerCreate(ctx.request.body);
-		if (!validation.valid) throw ctx.throw(400, validation.error, { expose: false });
+		const data = validated(ctx, validateCustomerCreate(ctx.request.body));
 
-		try {
-			const customer = await createCustomer(validation.data);
+		const customer = await createCustomer(data);
 
-			ctx.set('Location', `https://${ctx.host}${ctx.path}/${customer.id}`);
-			ctx.status = 201;
-			return (ctx.body = customer);
-		} catch (e) {
-			if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400, e, { expose: false });
-
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		created(ctx, customer.id);
+		ctx.body = customer;
 	});
 
 customersRouter
-	// Public route to return a customer with product object
-	// TEMP: auth required for now, until customer tokens are available
+
 	.get('/:id', authorizeUser, async ctx => {
-		try {
-			const customer = await getCustomer(ctx.params.id);
-
-			return (ctx.body = customer);
-		} catch (e) {
-			if (isServiceError(e) && e.code === 'NOT_FOUND') throw ctx.throw(404);
-
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await getCustomer(resourceId(ctx));
 	})
-	.delete('/:id', authorizeUser, requiresPermission('admin'), async ctx => {
-		try {
-			const customer = await updateCustomer(ctx.params.id, { updatedBy: ctx.state.user!.id, status: 'disabled' });
-
-			return (ctx.body = customer);
-		} catch (e) {
-			if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400);
-
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+	.delete('/:id', authorizeUser, requiresPermission('admin'), ctx => {
+		// V1 has never supported customer deletion. There is no customer status column.
+		ctx.throw(400);
 	});
-
 export default customersRouter;

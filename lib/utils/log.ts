@@ -4,8 +4,9 @@
  * Class for creating a Pino logger
  */
 import { pino } from 'pino';
+import { runtime } from '../config.js';
 
-import type { AppContext } from '../index.js';
+import type { AppContext } from '../app.js';
 
 export type { Logger } from 'pino';
 
@@ -44,9 +45,8 @@ function stackdriverFormatter(
 	if (request) {
 		obj.httpRequest = {
 			requestMethod: request.method,
-			requestUrl: request.href,
+			requestUrl: request.path,
 			remoteIp: request.ip,
-			referer: request.headers.referer,
 			status: response?.status,
 			userAgent: request.headers['user-agent'],
 			...(ctx?.state.responseTime && {
@@ -63,18 +63,7 @@ function stackdriverFormatter(
 function requestSerializer(request: AppContext['request']) {
 	if (!request) return request;
 
-	const reqObj = {
-		method: request.method,
-		url: request.originalUrl,
-		headers: { ...request.headers },
-		remoteAddress: request.ip
-	};
-
-	if (request.headers.authorization) {
-		reqObj.headers.authorization = `${request.headers.authorization.substring(0, 20)}...`;
-	}
-
-	return reqObj;
+	return { method: request.method, url: request.path, remoteAddress: request.ip };
 }
 
 function ctxSerializer(ctx: AppContext) {
@@ -100,24 +89,20 @@ function responseSerializer(response: AppContext['response']) {
 	return resObj;
 }
 
-function errSerializer(err: Record<string, unknown> & { context?: Record<string, unknown> }) {
-	if (!err) return err;
-
-	const errObj = {
-		...err,
+// Third-party exceptions can include credentials, request bodies and URLs.
+function errSerializer(err: Error & { code?: string }) {
+	return {
 		name: err.name,
-		message: err.message,
 		code: err.code,
-		context: err.context,
-		headers: err.headers,
 		stack: err.stack
+			?.split('\n')
+			.filter(line => line.startsWith('    at '))
+			.join('\n')
 	};
-
-	return errObj;
 }
 
-const NODE_ENV = process.env.NODE_ENV,
-	logLevel = process.env.LOG_LEVEL || (NODE_ENV !== 'production' ? 'debug' : 'info'),
+const NODE_ENV = runtime.environment,
+	logLevel = runtime.logLevel || (NODE_ENV !== 'production' ? 'debug' : 'info'),
 	logger = pino({
 		name: 'Mustache Bash API Logger',
 		level: logLevel,
@@ -129,11 +114,12 @@ const NODE_ENV = process.env.NODE_ENV,
 				level: (_label, number) => ({ severity: levelToSeverity(number) })
 			}
 		}),
-		...(NODE_ENV !== 'production' && {
-			transport: {
-				target: './log-prettifier.js'
-			}
-		}),
+		...(NODE_ENV !== 'production' &&
+			NODE_ENV !== 'test' && {
+				transport: {
+					target: './log-prettifier.js'
+				}
+			}),
 		serializers: {
 			request: requestSerializer,
 			response: responseSerializer,

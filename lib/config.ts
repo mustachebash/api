@@ -38,3 +38,9 @@ export const braintree = {
 	privateKey: process.env.BRAINTREE_PRIVATE_KEY,
 	serviceFee: 0
 };
+
+export const runtime = {
+	environment: process.env.NODE_ENV,
+	version: process.env.npm_package_version ?? 'unknown',
+	logLevel: process.env.LOG_LEVEL
+};

@@ -9,11 +9,12 @@
 	"scripts": {
 		"dev": "tsx watch --clear-screen=false lib/index.ts",
 		"build": "rm -rf dist && tsc",
-		"test": "eslint . && prettier --check . && tsc --noEmit",
+		"test": "eslint . && prettier --check . && tsc -p tsconfig.test.json --noEmit",
 		"format": "prettier --write .",
 		"start": "node .",
 		"check:updates": "ncu",
-		"update:packages": "ncu -u"
+		"update:packages": "ncu -u",
+		"test:integration": "bash test/integration.sh"
 	},
 	"license": "ISC",
 	"dependencies": {
@@ -24,11 +25,8 @@
 		"jsonwebtoken": "^9.0.2",
 		"koa": "^2.16.1",
 		"koa-bodyparser": "^4.4.1",
-		"mailchimp-api-v3": "^1.15.0",
-		"mailgun-js": "^0.22.0",
 		"pino": "^9.6.0",
-		"postgres": "^3.4.5",
-		"uuid": "^11.1.0"
+		"postgres": "^3.4.5"
 	},
 	"devDependencies": {
 		"@eslint/js": "^9.39.2",
@@ -38,9 +36,7 @@
 		"@types/koa__cors": "^5.0.0",
 		"@types/koa__router": "^12.0.4",
 		"@types/koa-bodyparser": "^4.3.12",
-		"@types/mailgun-js": "^0.22.19",
 		"@types/node": "^22.15.1",
-		"@types/uuid": "^10.0.0",
 		"chalk": "^5.4.1",
 		"eslint": "^9.25.1",
 		"eslint-plugin-prettier": "^5.5.5",

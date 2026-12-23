@@ -2,31 +2,14 @@
  * Transactions service handles all transaction operations and Braintree
  * @type {object}
  */
-import braintree from 'braintree';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import type { Transaction as ProcessorTransaction } from 'braintree';
+import { gateway } from '../utils/payments.js';
 import { sql } from '../utils/db.js';
 import { braintree as btConfig } from '../config.js';
 
-const gateway = new braintree.BraintreeGateway({
-	environment: braintree.Environment[btConfig.environment as keyof typeof braintree.Environment],
-	merchantId: btConfig.merchantId!,
-	publicKey: btConfig.publicKey!,
-	privateKey: btConfig.privateKey!
-});
-
-class TransactionsServiceError extends Error {
-	code: string;
-	context: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class TransactionsServiceError extends ServiceError {}
 
 export type Transaction = {
 	id: string;
@@ -34,11 +17,11 @@ export type Transaction = {
 	created: Date;
 	type: 'sale' | 'refund' | 'void';
 	orderId: string;
-	processorTransactionId: string;
-	processorCreatedAt: Date;
-	processor: string;
+	processorTransactionId: string | null;
+	processorCreatedAt: Date | null;
+	processor: string | null;
 	parentTransactionId: string | null;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
 type TransactionRow = Omit<Transaction, 'amount'> & { amount: string | null };
@@ -70,7 +53,7 @@ export async function getTransactions({
 
 		return transactions.map(convertAmountToNumber);
 	} catch (e) {
-		throw new TransactionsServiceError('Could not query transactions', 'UNKNOWN', e);
+		throw new TransactionsServiceError('Could not query transactions', 'DB_ERROR', e);
 	}
 }
 
@@ -85,7 +68,7 @@ export async function getTransaction(id: string): Promise<Transaction> {
 		`
 		).map(convertAmountToNumber);
 	} catch (e) {
-		throw new TransactionsServiceError('Could not query transaction', 'UNKNOWN', e);
+		throw new TransactionsServiceError('Could not query transaction', 'DB_ERROR', e);
 	}
 
 	if (!transaction) throw new TransactionsServiceError('Transaction not found', 'NOT_FOUND');
@@ -93,19 +76,19 @@ export async function getTransaction(id: string): Promise<Transaction> {
 	return transaction;
 }
 
-export async function getTransactionProcessorDetails(id: string) {
-	let transaction: { processorTransactionId: string } | undefined;
+export async function getTransactionProcessorDetails(id: string): Promise<Omit<ProcessorTransaction, 'merchantId'> & { merchantId: string | undefined }> {
+	let transaction: { processorTransactionId: string | null } | undefined;
 	try {
-		[transaction] = await sql<{ processorTransactionId: string }[]>`
+		[transaction] = await sql<{ processorTransactionId: string | null }[]>`
 			SELECT processor_transaction_id
 			FROM transactions
 			WHERE id = ${id}
 		`;
 	} catch (e) {
-		throw new TransactionsServiceError('Could not query transaction', 'UNKNOWN', e);
+		throw new TransactionsServiceError('Could not query transaction', 'DB_ERROR', e);
 	}
 
-	if (!transaction) throw new TransactionsServiceError('Transaction not found', 'NOT_FOUND');
+	if (!transaction?.processorTransactionId) throw new TransactionsServiceError('Transaction not found', 'NOT_FOUND');
 
 	try {
 		return { ...(await gateway.transaction.find(transaction.processorTransactionId)), merchantId: btConfig.merchantId };

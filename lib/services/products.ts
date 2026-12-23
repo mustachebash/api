@@ -3,40 +3,23 @@
  * Handles all product actions
  * @type {Object}
  */
-import { sql, type JSONValue } from '../utils/db.js';
-import type { TransactionSql } from 'postgres';
-import { v4 as uuidV4 } from 'uuid';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import { sql } from '../utils/db.js';
+import { type ScheduledProduct, scheduledProductColumns, getProductAvailability, getNextTierProductId, checkoutGraceMs, rollProductTier, productScheduleColumns } from '../utils/availability.js';
+import type { ProductCreateInput, ProductUpdateInput } from '../utils/validation.js';
+import { randomUUID as uuidV4 } from 'node:crypto';
 
-class ProductsServiceError extends Error {
-	code: string;
-	context: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class ProductsServiceError extends ServiceError {}
 
 const productColumns = ['id', 'status', 'type', 'name', 'description', 'admission_tier', 'price', 'event_id', 'target_product_id', 'promo', 'max_quantity', 'created', 'updated', 'updated_by', 'meta'];
-
-// The existing availability columns store UTC timestamps without a time zone.
-export const productScheduleColumns = sql`
-	available_from AT TIME ZONE 'UTC' AS available_from,
-	available_until AT TIME ZONE 'UTC' AS available_until,
-	next_tier_product_id
-`;
 
 const convertPriceToNumber = (p: ProductRow): Product => ({ ...p, price: Number(p.price) });
 
 export type ProductType = 'ticket' | 'upgrade' | 'bundle-ticket' | 'accomodation';
 export type Product = {
 	id: string;
-	status?: string;
+	status: 'active' | 'inactive' | 'archived';
 	price: number;
 	name: string;
 	description: string;
@@ -45,129 +28,21 @@ export type Product = {
 	availableFrom?: Date | null;
 	availableUntil?: Date | null;
 	nextTierProductId?: string | null;
-	eventId?: string;
-	admissionTier?: string;
-	targetProductId?: string;
-	promo?: boolean;
-	created?: Date;
-	updated?: Date;
-	updatedBy?: string | null;
-	meta: Record<string, unknown>;
+	eventId: string | null;
+	admissionTier: string | null;
+	targetProductId: string | null;
+	promo: boolean;
+	created: Date;
+	updated: Date;
+	updatedBy: string | null;
+	meta: Metadata;
 };
 
 type ProductRow = Omit<Product, 'price'> & { price: string };
 
-type ProductSchedule = Pick<Product, 'id' | 'meta' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'>;
-type ScheduledProduct = ProductSchedule & {
-	eventId: string | null;
-	status: string | null;
-	type: ProductType;
-	maxQuantity: number | null;
-};
-
-const scheduledProductColumns = sql`id, event_id, status, type, max_quantity, meta, ${productScheduleColumns}`;
-
-function getNextTierProductId({ id, meta, nextTierProductId }: ProductSchedule): string | null {
-	const nextId = nextTierProductId ?? meta.nextTierProductId;
-	if (typeof nextId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(nextId)) return null;
-
-	const normalizedId = nextId.toLowerCase();
-	return normalizedId === id ? null : normalizedId;
-}
-
-export function getProductAvailability({ availableFrom, availableUntil, meta }: Pick<Product, 'availableFrom' | 'availableUntil' | 'meta'>) {
-	const parseDate = (column: Date | null | undefined, legacy: unknown) => {
-		const time = column?.getTime() ?? (typeof legacy === 'string' ? Date.parse(legacy) : NaN);
-		return Number.isFinite(time) ? time : null;
-	};
-
-	return {
-		start: parseDate(availableFrom, meta.saleStartsAt),
-		end: parseDate(availableUntil, meta.saleEndsAt)
-	};
-}
-
-async function hasInventory(product: ScheduledProduct, tx: TransactionSql): Promise<boolean> {
-	if (product.maxQuantity === null || product.maxQuantity <= 0) return true;
-
-	const [{ available }] = await tx<{ available: boolean }[]>`
-		SELECT COALESCE(SUM(oi.quantity), 0) < ${product.maxQuantity} AS available
-		FROM order_items oi
-		JOIN orders o ON o.id = oi.order_id AND o.status <> 'canceled'
-		WHERE oi.product_id = ${product.id}
-	`;
-	return available;
-}
-
-export async function rollProductTier(product: ProductSchedule, trigger: 'quantity' | { checkoutGraceMs: number }): Promise<ScheduledProduct | undefined> {
-	const nextId = getNextTierProductId(product);
-
-	return sql.begin(async tx => {
-		// Checkout and the scheduler lock both rows in the same order.
-		const tiers = await tx<ScheduledProduct[]>`
-			SELECT ${scheduledProductColumns}
-			FROM products
-			WHERE id IN (${product.id}, ${nextId})
-			ORDER BY id
-			FOR UPDATE
-		`;
-		const current = tiers.find(tier => tier.id === product.id);
-		if (!current || current.type === 'bundle-ticket' || getNextTierProductId(current) !== nextId) return;
-		let next = tiers.find(tier => tier.id === nextId);
-		if (trigger !== 'quantity' && next && next.eventId !== current.eventId) next = undefined;
-
-		const now = Date.now();
-		const { start, end } = getProductAvailability(current);
-		const ended = end !== null && end <= now;
-		if (current.status === 'archived') {
-			if (trigger !== 'quantity' && ended) return next;
-			return;
-		}
-
-		if (trigger !== 'quantity' && current.status === 'inactive' && start !== null && start <= now) {
-			if (!ended) {
-				if (await hasInventory(current, tx)) {
-					await tx`UPDATE products SET status = 'active', updated = now() WHERE id = ${current.id}`;
-				}
-				return;
-			}
-			// A whole window can elapse while the API is down. Advance it without granting grace.
-		} else if (current.status !== 'active' || (trigger !== 'quantity' && !ended)) {
-			return;
-		}
-
-		// Move the storefront to the next tier at the cutoff while allowing existing carts to finish.
-		if (trigger === 'quantity' || current.status === 'inactive' || (end !== null && end + trigger.checkoutGraceMs <= now)) {
-			await tx`
-				UPDATE products
-				SET status = 'archived', updated = now()
-				WHERE id = ${current.id}
-			`;
-		}
-
-		if (!next || next.type === 'bundle-ticket' || (next.status !== 'active' && next.status !== 'inactive') || !(await hasInventory(next, tx))) return;
-
-		const nextStart = getProductAvailability(next).start;
-		if (next.status === 'inactive' && (nextStart === null || nextStart <= now)) {
-			await tx`UPDATE products SET status = 'active', updated = now() WHERE id = ${next.id}`;
-			next.status = 'active';
-		}
-
-		if (current.eventId) {
-			await tx`
-				UPDATE events
-				SET meta = jsonb_set(meta, '{currentTicket}', to_jsonb(${next.id}::text))
-				WHERE id = ${current.eventId}
-				${trigger !== 'quantity' || ended ? tx`AND (meta->>'currentTicket' IS NULL OR meta->>'currentTicket' = ${current.id})` : tx``}
-			`;
-		}
-
-		return next;
-	});
-}
-
-export async function syncProductAvailability(checkoutGraceMs: number): Promise<void> {
-	const candidates = await sql<ScheduledProduct[]>`
+export async function syncProductAvailability(): Promise<void> {
+	try {
+		const candidates = await sql<ScheduledProduct[]>`
 		SELECT ${scheduledProductColumns}
 		FROM products
 		WHERE type <> 'bundle-ticket'
@@ -177,33 +52,37 @@ export async function syncProductAvailability(checkoutGraceMs: number): Promise<
 		)
 	`;
 
-	const now = Date.now();
-	const due = candidates
-		.map(product => {
-			const { start, end } = getProductAvailability(product);
-			// Process earlier cutoffs first when two adjacent tiers are already active.
-			let scheduledTime = start;
-			if (product.status === 'active') {
-				scheduledTime = end === null || getNextTierProductId(product) ? end : end + checkoutGraceMs;
-			} else if (start !== null && start <= now && end !== null && end <= now) {
-				scheduledTime = end;
-			}
-			return { product, scheduledTime };
-		})
-		.filter((candidate): candidate is { product: ScheduledProduct; scheduledTime: number } => candidate.scheduledTime !== null && candidate.scheduledTime <= now)
-		.sort((a, b) => a.scheduledTime - b.scheduledTime);
+		const now = Date.now();
+		const due = candidates
+			.map(product => {
+				const { start, end } = getProductAvailability(product);
+				// Process earlier cutoffs first when two adjacent tiers are already active.
+				let scheduledTime = start;
+				if (product.status === 'active') {
+					scheduledTime = end === null || getNextTierProductId(product) ? end : end + checkoutGraceMs;
+				} else if (start !== null && start <= now && end !== null && end <= now) {
+					scheduledTime = end;
+				}
+				return { product, scheduledTime };
+			})
+			.filter((candidate): candidate is { product: ScheduledProduct; scheduledTime: number } => candidate.scheduledTime !== null && candidate.scheduledTime <= now)
+			.sort((a, b) => a.scheduledTime - b.scheduledTime);
 
-	// Start linked chains at their outgoing tier when several cutoffs are due at once.
-	const successors = new Set(due.map(({ product }) => getNextTierProductId(product)));
-	const ordered = [...due.filter(({ product }) => !successors.has(product.id)), ...due.filter(({ product }) => successors.has(product.id))];
-	for (const { product } of ordered) {
-		let current: ScheduledProduct | undefined = product;
-		const visited = new Set<string>();
-		while (current && !visited.has(current.id)) {
-			visited.add(current.id);
-			current = await rollProductTier(current, { checkoutGraceMs });
-			if (current && (getProductAvailability(current).end ?? Infinity) > now) break;
+		// Start linked chains at their outgoing tier when several cutoffs are due at once.
+		const successors = new Set(due.map(({ product }) => getNextTierProductId(product)));
+		const ordered = [...due.filter(({ product }) => !successors.has(product.id)), ...due.filter(({ product }) => successors.has(product.id))];
+		for (const { product } of ordered) {
+			let current: ScheduledProduct | undefined = product;
+			const visited = new Set<string>();
+			while (current && !visited.has(current.id)) {
+				visited.add(current.id);
+				const tier: ScheduledProduct = current;
+				current = await sql.begin(tx => rollProductTier(tx, tier, 'schedule'));
+				if (current && (getProductAvailability(current).end ?? Infinity) > now) break;
+			}
 		}
+	} catch (e) {
+		throw new ProductsServiceError('Could not sync availability', 'DB_ERROR', e);
 	}
 }
 
@@ -225,65 +104,45 @@ export async function createProduct({
 	targetProductId,
 	promo,
 	meta
-}: Omit<Product, 'id'>) {
+}: ProductCreateInput): Promise<Product> {
 	if (!name || !description || !type) throw new ProductsServiceError('Missing product data', 'INVALID');
 	if (typeof price !== 'number') throw new ProductsServiceError('Price must be a number', 'INVALID');
 	if (type === 'ticket' && (!eventId || !admissionTier)) throw new ProductsServiceError('No event set for ticket', 'INVALID');
 	if (type === 'upgrade' && (!targetProductId || !admissionTier)) throw new ProductsServiceError('No product target set for ticket upgrade', 'INVALID');
 	if (type === 'bundle-ticket' && (!eventId || !targetProductId || !admissionTier)) throw new ProductsServiceError('No product target set for bundle ticket', 'INVALID');
 
-	const product: Product = {
+	const product = {
 		id: uuidV4(),
 		price,
 		name,
 		description,
 		type,
 		maxQuantity: maxQuantity || null,
-		meta: {
-			...meta
-		}
+		admissionTier: admissionTier ?? null,
+		eventId: type === 'upgrade' ? null : (eventId ?? null),
+		targetProductId: type === 'upgrade' || type === 'bundle-ticket' ? (targetProductId ?? null) : null,
+		promo: Boolean(promo),
+		availableFrom: utcTimestamp(availableFrom),
+		availableUntil: utcTimestamp(availableUntil),
+		nextTierProductId: nextTierProductId ?? null,
+		meta: sql.json(meta)
 	};
-
-	if (type === 'ticket') {
-		product.eventId = eventId;
-		product.admissionTier = admissionTier;
-		product.promo = Boolean(promo);
-	}
-
-	if (type === 'bundle-ticket') {
-		product.eventId = eventId;
-		product.targetProductId = targetProductId;
-		product.admissionTier = admissionTier;
-		product.promo = Boolean(promo);
-	}
-
-	if (type === 'upgrade') {
-		product.targetProductId = targetProductId;
-		product.admissionTier = admissionTier;
-		product.promo = Boolean(promo);
-	}
-
-	if (type === 'accomodation') {
-		product.eventId = eventId;
-		product.admissionTier = admissionTier;
-		product.promo = Boolean(promo);
-	}
 
 	try {
 		const [createdProduct] = (
 			await sql<ProductRow[]>`
-			INSERT INTO products ${sql({ ...product, availableFrom: utcTimestamp(availableFrom), availableUntil: utcTimestamp(availableUntil), nextTierProductId: nextTierProductId ?? null, meta: sql.json(product.meta as JSONValue) })}
+			INSERT INTO products ${sql(product)}
 			RETURNING ${sql(productColumns)}, ${productScheduleColumns}
 		`
 		).map(convertPriceToNumber);
 
 		return createdProduct;
 	} catch (e) {
-		throw new ProductsServiceError('Could not create product', 'UNKNOWN', e);
+		throw new ProductsServiceError('Could not create product', 'DB_ERROR', e);
 	}
 }
 
-export async function getProducts({ eventId, type }: { eventId?: string; type?: string } = {}) {
+export async function getProducts({ eventId, type }: { eventId?: string; type?: string } = {}): Promise<Product[]> {
 	try {
 		const products = await sql<ProductRow[]>`
 			SELECT ${sql(productColumns)}, ${productScheduleColumns}
@@ -295,11 +154,11 @@ export async function getProducts({ eventId, type }: { eventId?: string; type?: 
 
 		return products.map(convertPriceToNumber);
 	} catch (e) {
-		throw new ProductsServiceError('Could not query products', 'UNKNOWN', e);
+		throw new ProductsServiceError('Could not query products', 'DB_ERROR', e);
 	}
 }
 
-export async function getProduct(id: string) {
+export async function getProduct(id: string): Promise<Product> {
 	let product;
 	try {
 		[product] = (
@@ -310,7 +169,7 @@ export async function getProduct(id: string) {
 		`
 		).map(convertPriceToNumber);
 	} catch (e) {
-		throw new ProductsServiceError('Could not query products', 'UNKNOWN', e);
+		throw new ProductsServiceError('Could not query products', 'DB_ERROR', e);
 	}
 
 	if (!product) throw new ProductsServiceError('Product not found', 'NOT_FOUND');
@@ -318,7 +177,7 @@ export async function getProduct(id: string) {
 	return product;
 }
 
-export async function updateProduct(id: string, updates: Record<string, unknown>) {
+export async function updateProduct(id: string, updates: ProductUpdateInput & { updatedBy: string }): Promise<Product> {
 	for (const u in updates) {
 		// Update whitelist
 		if (!['name', 'price', 'description', 'status', 'maxQuantity', 'availableFrom', 'availableUntil', 'nextTierProductId', 'meta', 'updatedBy'].includes(u))
@@ -330,25 +189,30 @@ export async function updateProduct(id: string, updates: Record<string, unknown>
 	const { availableFrom, availableUntil, ...fields } = updates;
 	const values = {
 		...fields,
-		...(availableFrom !== undefined && { availableFrom: utcTimestamp(availableFrom as Date | null) }),
-		...(availableUntil !== undefined && { availableUntil: utcTimestamp(availableUntil as Date | null) })
+		...(availableFrom !== undefined && { availableFrom: utcTimestamp(availableFrom) }),
+		...(availableUntil !== undefined && { availableUntil: utcTimestamp(availableUntil) })
 	};
 
-	let product;
 	try {
-		[product] = (
-			await sql<ProductRow[]>`
-			UPDATE products
+		return await sql.begin(async tx => {
+			const [prior] = await tx<ProductRow[]>`SELECT ${sql(productColumns)}, ${productScheduleColumns} FROM products WHERE id=${id} FOR UPDATE`;
+			if (!prior) throw new ProductsServiceError('Product not found', 'NOT_FOUND');
+			const candidate = { ...prior, ...updates };
+			const { start, end } = getProductAvailability(candidate);
+			if ((availableFrom !== undefined || availableUntil !== undefined) && start !== null && end !== null && start >= end) throw new ProductsServiceError('Invalid sale window', 'INVALID');
+			if (updates.nextTierProductId?.toLowerCase() === id.toLowerCase()) throw new ProductsServiceError('Self-referencing product', 'INVALID');
+			const [product] = (
+				await tx<ProductRow[]>`
+				UPDATE products
 			SET ${sql(values)}, updated = now()
 			WHERE id = ${id}
 			RETURNING ${sql(productColumns)}, ${productScheduleColumns}
 		`
-		).map(convertPriceToNumber);
+			).map(convertPriceToNumber);
+			return product;
+		});
 	} catch (e) {
-		throw new ProductsServiceError('Could not update product', 'UNKNOWN', e);
+		if (e instanceof ProductsServiceError) throw e;
+		throw new ProductsServiceError('Could not update product', 'DB_ERROR', e);
 	}
-
-	if (!product) throw new ProductsServiceError('product not found', 'NOT_FOUND');
-
-	return product;
 }

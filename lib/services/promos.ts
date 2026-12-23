@@ -3,28 +3,20 @@
  * Handles all promo actions
  * @type {Object}
  */
-import { sql, type JSONValue } from '../utils/db.js';
-import { v4 as uuidV4 } from 'uuid';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import type { TransactionSql } from 'postgres';
+import { sql } from '../utils/db.js';
+import { randomUUID as uuidV4 } from 'node:crypto';
 
-class PromoServiceError extends Error {
-	code: string;
-	context: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class PromoServiceError extends ServiceError {}
 
 export type PromoType = 'single-use' | 'coupon';
 export type Promo = {
 	id: string;
 	created: Date;
+	updated: Date;
+	updatedBy: string | null;
 	createdBy: string;
 	price?: number;
 	percentDiscount?: number;
@@ -36,13 +28,13 @@ export type Promo = {
 	maxUses?: number;
 	status: string;
 	type: PromoType;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
 type PromoRow = Omit<Promo, 'price' | 'percentDiscount' | 'flatDiscount'> & {
-	price?: string;
-	percentDiscount?: string;
-	flatDiscount?: string;
+	price: string | null;
+	percentDiscount: string | null;
+	flatDiscount: string | null;
 };
 
 const promoColumns = [
@@ -80,11 +72,14 @@ export type PromoInput = {
 	maxUses?: number;
 	recipientName?: string;
 	recipientEmail?: string;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 	createdBy: string;
 };
-type PromoInsert = Omit<Promo, 'created' | 'updated'>;
-export async function createPromo({ price, flatDiscount, percentDiscount, maxUses, type, productId, productQuantity = 1, recipientName, recipientEmail, meta, createdBy }: PromoInput) {
+type PromoInsert = Omit<Promo, 'created' | 'updated' | 'updatedBy'>;
+export async function createPromo(
+	tx: TransactionSql,
+	{ price, flatDiscount, percentDiscount, maxUses, type, productId, productQuantity = 1, recipientName, recipientEmail, meta, createdBy }: PromoInput
+): Promise<Promo> {
 	if (!productId || !type) throw new PromoServiceError('Missing promo data', 'INVALID');
 	if (type === 'single-use') {
 		if (typeof productQuantity !== 'number' || productQuantity < 1) throw new PromoServiceError('Invalid product quantity for single-use promo', 'INVALID');
@@ -114,24 +109,24 @@ export async function createPromo({ price, flatDiscount, percentDiscount, maxUse
 	if (type === 'coupon') {
 		if (percentDiscount) promo.percentDiscount = percentDiscount;
 		if (flatDiscount) promo.flatDiscount = flatDiscount;
-		promo.maxUses = maxUses;
+		if (maxUses !== undefined) promo.maxUses = maxUses;
 	}
 
 	try {
 		const [createdPromo] = (
-			await sql<PromoRow[]>`
-			INSERT INTO promos ${sql({ ...promo, meta: sql.json(promo.meta as JSONValue) })}
+			await tx<PromoRow[]>`
+			INSERT INTO promos ${sql({ ...promo, meta: sql.json(promo.meta) })}
 			RETURNING ${sql(promoColumns)}
 		`
 		).map(convertPriceAndDiscountsToNumbers);
 
 		return createdPromo;
 	} catch (e) {
-		throw new PromoServiceError('Could not create promo', 'UNKNOWN', e);
+		throw new PromoServiceError('Could not create promo', 'DB_ERROR', e);
 	}
 }
 
-export async function getPromos({ eventId }: { eventId?: string } = {}) {
+export async function getPromos({ eventId }: { eventId?: string } = {}): Promise<Promo[]> {
 	try {
 		let promos;
 		if (eventId) {
@@ -151,11 +146,11 @@ export async function getPromos({ eventId }: { eventId?: string } = {}) {
 
 		return promos.map(convertPriceAndDiscountsToNumbers);
 	} catch (e) {
-		throw new PromoServiceError('Could not query promos', 'UNKNOWN', e);
+		throw new PromoServiceError('Could not query promos', 'DB_ERROR', e);
 	}
 }
 
-export async function getPromo(id: string) {
+export async function getPromo(id: string): Promise<Promo> {
 	let promo;
 	try {
 		[promo] = (
@@ -166,7 +161,7 @@ export async function getPromo(id: string) {
 		`
 		).map(convertPriceAndDiscountsToNumbers);
 	} catch (e) {
-		throw new PromoServiceError('Could not query promos', 'UNKNOWN', e);
+		throw new PromoServiceError('Could not query promos', 'DB_ERROR', e);
 	}
 
 	if (!promo) throw new PromoServiceError('Promo not found', 'NOT_FOUND');
@@ -174,7 +169,7 @@ export async function getPromo(id: string) {
 	return promo;
 }
 
-export async function updatePromo(id: string, updates: Record<string, unknown>) {
+export async function updatePromo(id: string, updates: Partial<Pick<Promo, 'recipientName' | 'price' | 'status' | 'meta'>> & { updatedBy: string }): Promise<Promo> {
 	for (const u in updates) {
 		// Update whitelist
 		if (!['recipientName', 'price', 'status', 'meta', 'updatedBy'].includes(u)) throw new PromoServiceError('Invalid promo data', 'INVALID');
@@ -193,7 +188,7 @@ export async function updatePromo(id: string, updates: Record<string, unknown>) 
 		`
 		).map(convertPriceAndDiscountsToNumbers);
 	} catch (e) {
-		throw new PromoServiceError('Could not update promo', 'UNKNOWN', e);
+		throw new PromoServiceError('Could not update promo', 'DB_ERROR', e);
 	}
 
 	if (!promo) throw new PromoServiceError('Promo not found', 'NOT_FOUND');

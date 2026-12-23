@@ -3,25 +3,14 @@
  * Handles all event actions
  * @type {Object}
  */
-import { sql, type JSONValue } from '../utils/db.js';
-import { v4 as uuidV4 } from 'uuid';
-import { getProductAvailability } from './products.js';
-import type { EventCreateInput } from '../utils/validation.js';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import { sql } from '../utils/db.js';
+import { randomUUID as uuidV4 } from 'node:crypto';
+import { getProductAvailability } from '../utils/availability.js';
+import type { EventCreateInput, EventUpdateInput } from '../utils/validation.js';
 
-class EventsServiceError extends Error {
-	code: string;
-	context: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class EventsServiceError extends ServiceError {}
 
 export type Event = {
 	id: string;
@@ -36,7 +25,7 @@ export type Event = {
 	budget: number | null;
 	alcoholRevenue: number | null;
 	foodRevenue: number | null;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
 type EventRow = Omit<Event, 'budget' | 'alcoholRevenue' | 'foodRevenue'> & {
@@ -64,7 +53,7 @@ export async function getEvents({ status }: { status?: string } = {}): Promise<E
 
 		return events.map(convertNumericTypeToNumbers);
 	} catch (e) {
-		throw new EventsServiceError('Could not query events', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query events', 'DB_ERROR', e);
 	}
 }
 
@@ -79,7 +68,7 @@ export async function getEvent(id: string): Promise<Event> {
 		`
 		).map(convertNumericTypeToNumbers);
 	} catch (e) {
-		throw new EventsServiceError('Could not query event', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event', 'DB_ERROR', e);
 	}
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
@@ -105,7 +94,7 @@ export async function createEvent(newEvent: EventCreateInput): Promise<Event> {
 		budget: newEvent.budget ?? null,
 		alcoholRevenue: newEvent.alcoholRevenue ?? null,
 		foodRevenue: newEvent.foodRevenue ?? null,
-		meta: sql.json({ ...newEvent.meta } as JSONValue)
+		meta: sql.json({ ...newEvent.meta })
 	};
 
 	try {
@@ -118,11 +107,11 @@ export async function createEvent(newEvent: EventCreateInput): Promise<Event> {
 
 		return createdEvent;
 	} catch (e) {
-		throw new EventsServiceError('Could not create event', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not create event', 'DB_ERROR', e);
 	}
 }
 
-export async function updateEvent(id: string, updates: Record<string, unknown>): Promise<Event> {
+export async function updateEvent(id: string, updates: EventUpdateInput & { updatedBy: string }): Promise<Event> {
 	for (const u in updates) {
 		// Update whitelist
 		if (!['date', 'name', 'openingSales', 'salesEnabled', 'maxCapacity', 'alcoholRevenue', 'foodRevenue', 'status', 'budget', 'meta', 'updatedBy'].includes(u))
@@ -142,7 +131,7 @@ export async function updateEvent(id: string, updates: Record<string, unknown>):
 		`
 		).map(convertNumericTypeToNumbers);
 	} catch (e) {
-		throw new EventsServiceError('Could not update event', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not update event', 'DB_ERROR', e);
 	}
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
@@ -154,7 +143,7 @@ type EventSettingsProduct = {
 	id: string;
 	name: string;
 	description: string;
-	price: string;
+	price: number;
 	status: string;
 	eventId: string;
 	admissionTier: string;
@@ -162,7 +151,7 @@ type EventSettingsProduct = {
 	availableFrom: string | null;
 	availableUntil: string | null;
 	nextTierProductId: string | null;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
 type EventSettings = {
@@ -171,7 +160,7 @@ type EventSettings = {
 	date: Date;
 	openingSales: Date | null;
 	salesEnabled: boolean;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 	products: EventSettingsProduct[];
 };
 
@@ -215,7 +204,7 @@ export async function getEventSettings(id: string): Promise<EventSettings> {
 			GROUP BY e.id
 		`;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event', 'DB_ERROR', e);
 	}
 
 	if (!event) throw new EventsServiceError('Event not found', 'NOT_FOUND');
@@ -262,7 +251,7 @@ type EventSummary = {
 	checkedIn: number;
 };
 
-export async function getEventSummary(id: string): Promise<EventSummary> {
+export async function getEventSummary(id: string): Promise<EventSummary | undefined> {
 	try {
 		const [summary] = (
 			await sql<EventSummaryRow[]>`
@@ -270,8 +259,8 @@ export async function getEventSummary(id: string): Promise<EventSummary> {
 				e.id as event_id,
 				count(g.id) FILTER (WHERE g.status <> 'archived') as total_guests,
 				count(g.id) FILTER (WHERE g.status <> 'archived' AND g.created_reason != 'comp') as total_paid_guests,
-				count(g.id) FILTER (WHERE g.created_reason = 'comp') as total_comped_guests,
-				count(g.id) FILTER (WHERE g.admission_tier = 'vip') as total_vip_guests,
+				count(g.id) FILTER (WHERE g.status <> 'archived' AND g.created_reason = 'comp') as total_comped_guests,
+				count(g.id) FILTER (WHERE g.status <> 'archived' AND g.admission_tier = 'vip') as total_vip_guests,
 				count(g.id) FILTER (
 					WHERE (g.created AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::date = (now() AT TIME ZONE 'America/Los_Angeles')::date
 					AND g.created_reason = 'purchase'
@@ -297,7 +286,7 @@ export async function getEventSummary(id: string): Promise<EventSummary> {
 
 		return summary;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event summary', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event summary', 'DB_ERROR', e);
 	}
 }
 
@@ -307,7 +296,7 @@ type EventExtendedStatsRow = {
 	eventMaxCapacity: number | null;
 	alcoholRevenue: string | null;
 	foodRevenue: string | null;
-	salesTiers: { name: string; quantity: string; price: string }[];
+	salesTiers: { name: string; quantity: number; price: number }[];
 	totalRevenue: string | null;
 	totalPromoRevenue: string | null;
 	revenueToday: string;
@@ -320,14 +309,14 @@ type EventExtendedStats = {
 	eventMaxCapacity: number | null;
 	alcoholRevenue: number;
 	foodRevenue: number;
-	salesTiers: { name: string; quantity: string; price: string }[];
+	salesTiers: { name: string; quantity: number; price: number }[];
 	totalRevenue: number;
 	totalPromoRevenue: number;
 	revenueToday: number;
 	promoRevenueToday: number;
 };
 
-export async function getEventExtendedStats(id: string): Promise<EventExtendedStats> {
+export async function getEventExtendedStats(id: string): Promise<EventExtendedStats | undefined> {
 	try {
 		const [extendedStats] = (
 			await sql<EventExtendedStatsRow[]>`
@@ -474,7 +463,7 @@ export async function getEventExtendedStats(id: string): Promise<EventExtendedSt
 
 		return extendedStats;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event extended stats', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event extended stats', 'DB_ERROR', e);
 	}
 }
 
@@ -503,7 +492,7 @@ export async function getEventDailyTickets(id: string): Promise<{ date: Date; ti
 
 		return chart;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event extended stats', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event extended stats', 'DB_ERROR', e);
 	}
 }
 
@@ -523,6 +512,7 @@ export async function getOpeningSales(id: string): Promise<{ minuteCreated: stri
 				ON p.event_id = e.id
 			WHERE
 				p.event_id = ${id}
+				AND o.status <> 'canceled'
 				AND (o.created AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::DATE = (e.opening_sales AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::DATE
 			GROUP BY minute_created
 			ORDER BY 1 ASC;
@@ -534,7 +524,7 @@ export async function getOpeningSales(id: string): Promise<{ minuteCreated: stri
 
 		return chart;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event extended stats', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event extended stats', 'DB_ERROR', e);
 	}
 }
 
@@ -558,6 +548,6 @@ export async function getEventCheckins(id: string): Promise<{ minuteCheckedIn: s
 
 		return chart;
 	} catch (e) {
-		throw new EventsServiceError('Could not query event extended stats', 'UNKNOWN', e);
+		throw new EventsServiceError('Could not query event extended stats', 'DB_ERROR', e);
 	}
 }

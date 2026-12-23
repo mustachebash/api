@@ -4,3 +4,7 @@
 README.md
 Dockerfile
 scripts/
+
+node_modules/
+dist/
+test/

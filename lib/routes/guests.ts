@@ -1,9 +1,9 @@
+import { validated, resourceId, created } from './shared.js';
+import { validateFilters, validateGuestCreate, validateGuestUpdate } from '../utils/validation.js';
 import Router from '@koa/router';
 import { authorizeUser, requiresPermission } from '../middleware/auth.js';
 import { createGuest, getGuests, getGuest, updateGuest, archiveGuest } from '../services/guests.js';
-import { isServiceError } from '../utils/type-guards.js';
-import { validateGuestCreate, validateGuestUpdate } from '../utils/validation.js';
-import { AppContext } from '../index.js';
+import type { AppContext } from '../app.js';
 
 const guestsRouter = new Router<AppContext['state'], AppContext>({
 	prefix: '/guests'
@@ -13,70 +13,28 @@ guestsRouter.use(authorizeUser);
 
 guestsRouter
 	.get('/', async ctx => {
-		try {
-			const guests = await getGuests(ctx.query);
-
-			return (ctx.body = guests);
-		} catch (e) {
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await getGuests(validated(ctx, validateFilters('guests', ctx.query)));
 	})
 	.post('/', requiresPermission('write'), async ctx => {
-		const validation = validateGuestCreate(ctx.request.body);
-		if (!validation.valid) throw ctx.throw(400, validation.error, { expose: false });
+		const data = validated(ctx, validateGuestCreate(ctx.request.body));
 
-		try {
-			const guest = await createGuest({ ...validation.data, createdBy: ctx.state.user!.id, createdReason: 'comp' });
+		const guest = await createGuest({ ...data, createdBy: ctx.state.user.id, createdReason: 'comp' });
 
-			ctx.set('Location', `https://${ctx.host}${ctx.path}/${guest.id}`);
-			ctx.status = 201;
-			return (ctx.body = guest);
-		} catch (e) {
-			if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400, e, { expose: false });
-
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		created(ctx, guest.id);
+		ctx.body = guest;
 	});
 
 guestsRouter
 	.get('/:id', async ctx => {
-		try {
-			const guest = await getGuest(ctx.params.id);
-
-			if (!guest) throw ctx.throw(404);
-
-			return (ctx.body = guest);
-		} catch (e) {
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await getGuest(resourceId(ctx));
 	})
 	.patch('/:id', async ctx => {
-		const validation = validateGuestUpdate(ctx.request.body);
-		if (!validation.valid) throw ctx.throw(400, validation.error, { expose: false });
+		const data = validated(ctx, validateGuestUpdate(ctx.request.body));
 
-		try {
-			const guest = await updateGuest(ctx.params.id, { updatedBy: ctx.state.user!.id, ...validation.data });
-
-			return (ctx.body = guest);
-		} catch (e) {
-			if (isServiceError(e) && e.code === 'INVALID') throw ctx.throw(400, e, { expose: false });
-
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await updateGuest(resourceId(ctx), { updatedBy: ctx.state.user.id, ...data });
 	})
 	.delete('/:id', async ctx => {
-		try {
-			const guest = await archiveGuest(ctx.params.id, ctx.state.user!.id);
-
-			return (ctx.body = guest);
-		} catch (e) {
-			if (e instanceof Error) throw ctx.throw(e);
-			throw e;
-		}
+		ctx.body = await archiveGuest(resourceId(ctx), ctx.state.user.id);
 	});
 
 export default guestsRouter;

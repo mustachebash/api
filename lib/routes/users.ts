@@ -1,7 +1,8 @@
+import { resourceId } from './shared.js';
 import Router from '@koa/router';
 import { authorizeUser } from '../middleware/auth.js';
 import { getUsers, getUser } from '../services/auth.js';
-import { AppContext } from '../index.js';
+import type { AppContext } from '../app.js';
 
 const usersRouter = new Router<AppContext['state'], AppContext>({
 	prefix: '/users'
@@ -10,28 +11,11 @@ const usersRouter = new Router<AppContext['state'], AppContext>({
 usersRouter.use(authorizeUser);
 
 usersRouter.get('/', async ctx => {
-	try {
-		const users = await getUsers();
-
-		return (ctx.body = users);
-	} catch (e) {
-		if (e instanceof Error) throw ctx.throw(e);
-		throw e;
-	}
+	ctx.body = await getUsers();
 });
 
 usersRouter.get('/:id', async ctx => {
-	try {
-		const user = await getUser(ctx.params.username);
-
-		if (!user) throw ctx.throw(404);
-
-		delete user.password;
-		return (ctx.body = user);
-	} catch (e) {
-		if (e instanceof Error) throw ctx.throw(e);
-		throw e;
-	}
+	ctx.body = await getUser(resourceId(ctx));
 });
 
 export default usersRouter;

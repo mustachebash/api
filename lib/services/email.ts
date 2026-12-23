@@ -6,69 +6,76 @@
 import crypto from 'crypto';
 import * as config from '../config.js';
 import log from '../utils/log.js';
-import MailgunJs from 'mailgun-js';
-import MailChimpClient from 'mailchimp-api-v3';
+import { formatRecipient } from '../utils/recipient.js';
 
-const mailgun = MailgunJs({ apiKey: config.mailgun.apiKey!, domain: config.mailgun.domain! });
+const md5 = (string: string) => crypto.createHash('md5').update(string).digest('hex');
 
-const mailchimp = new MailChimpClient(config.mailchimp.apiKey!),
-	md5 = (string: string) => crypto.createHash('md5').update(string).digest('hex');
+// Only transport errors are logged. Provider responses can contain the original message or link.
+async function deliver(url: string, method: 'PUT' | 'POST', credentials: string, body: FormData | string): Promise<void> {
+	const response = await fetch(url, {
+		method,
+		redirect: 'error',
+		signal: AbortSignal.timeout(15000),
+		headers: {
+			Authorization: `Basic ${Buffer.from(credentials).toString('base64')}`,
+			...(typeof body === 'string' && { 'Content-Type': 'application/json' })
+		},
+		body
+	});
+	await response.body?.cancel();
+	if (!response.ok) throw new Error(`Email provider returned ${response.status}`);
+}
+
+async function sendMessage(message: { from: string; to: string; subject: string; html: string }): Promise<void> {
+	try {
+		const { domain, apiKey } = config.mailgun;
+		if (!domain || !apiKey) throw new Error('Missing Mailgun configuration');
+		const body = new FormData();
+		for (const [key, value] of Object.entries(message)) body.set(key, value);
+		await deliver(`https://api.mailgun.net/v3/${domain}/messages`, 'POST', `api:${apiKey}`, body);
+	} catch (err) {
+		log.error({ err }, 'Ticket email failed to send');
+	}
+}
 
 /**
  * Escape user-supplied text before it is interpolated into email HTML
  */
-export function escapeHtml(value: string): string {
+function escapeHtml(value: string): string {
 	return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Exactly one plain address: no whitespace, commas, angle brackets or quotes
-const SINGLE_EMAIL_PATTERN = /^[^\s@<>,;:"()[\]\\]+@[^\s@<>,;:"()[\]\\]+\.[^\s@<>,;:"()[\]\\]+$/;
-
-/**
- * Build a single recipient (`"First Last" <email>`) from user-supplied values.
- * Returns null when the email is not exactly one plain address, so nothing is sent.
- */
-export function formatRecipient(firstName: string, lastName: string, email: string): string | null {
-	const address = email.trim();
-	if (!SINGLE_EMAIL_PATTERN.test(address)) return null;
-
-	// Strip control characters and anything that could break out of the quoted display name
-	const displayName = `${firstName} ${lastName}`
-		// eslint-disable-next-line no-control-regex
-		.replace(/[\u0000-\u001f\u007f"\\<>]/g, '')
-		.replace(/\s+/g, ' ')
-		.trim();
-
-	return displayName ? `"${displayName}" <${address}>` : address;
-}
-
-/**
- * This will upsert a member into a list with first and last names, subscribe by default (but leave existing statuses in place)
- * then apply all tags listed
- * @param  {string}  listId    Mailchimp list id
- * @param  {string}  email     subscriber email
- * @param  {string}  firstName subscriber first name
- * @param  {string}  lastName  subscriber last name
- * @param  {Array}   [tags=[] string }]   tags to apply to member
- * @return {Promise}
- */
-export async function upsertEmailSubscriber(listId: string, { email, firstName, lastName, tags = [] }: { email: string; firstName: string; lastName: string; tags?: string[] }) {
+export async function upsertEmailSubscriber(listId: string, { email, firstName, lastName, tags = [] }: { email: string; firstName: string; lastName: string; tags?: string[] }): Promise<void> {
 	const memberHash = md5(email.toLowerCase());
 
 	try {
-		await mailchimp.put(`/lists/${listId}/members/${memberHash}`, {
-			email_address: email,
-			status_if_new: 'subscribed',
-			merge_fields: {
-				FNAME: firstName,
-				LNAME: lastName
-			}
-		});
+		const key = config.mailchimp.apiKey;
+		const region = key?.split('-')[1];
+		if (!key || !region || !/^[a-z0-9]+$/i.test(region)) throw new Error('Missing Mailchimp configuration');
+		const url = `https://${region}.api.mailchimp.com/3.0/lists/${listId}/members/${memberHash}`;
+		await deliver(
+			url,
+			'PUT',
+			`api:${key}`,
+			JSON.stringify({
+				email_address: email,
+				status_if_new: 'subscribed',
+				merge_fields: {
+					FNAME: firstName,
+					LNAME: lastName
+				}
+			})
+		);
 
 		if (tags.length) {
-			await mailchimp.post(`/lists/${listId}/members/${memberHash}/tags`, {
-				tags: tags.map(tag => ({ name: tag, status: 'active' }))
-			});
+			await deliver(
+				`${url}/tags`,
+				'POST',
+				`api:${key}`,
+				JSON.stringify({
+					tags: tags.map(tag => ({ name: tag, status: 'active' }))
+				})
+			);
 		}
 
 		log.info({ email, listId }, 'Email successfully added to list');
@@ -77,7 +84,7 @@ export async function upsertEmailSubscriber(listId: string, { email, firstName, 
 	}
 }
 
-export function sendReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, confirmation: string, orderId: string, orderToken: string, amount: number) {
+export function sendReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, confirmation: string, orderId: string, orderToken: string, amount: number): void {
 	const to = formatRecipient(guestFirstName, guestLastName, guestEmail);
 	if (!to) {
 		log.warn({ guestEmail }, 'Invalid recipient, email not sent');
@@ -85,13 +92,11 @@ export function sendReceipt(guestFirstName: string, guestLastName: string, guest
 	}
 	const htmlFirstName = escapeHtml(guestFirstName);
 
-	mailgun
-		.messages()
-		.send({
-			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to,
-			subject: 'Your Tickets & Confirmation For Mustache Bash 2027',
-			html: `
+	void sendMessage({
+		from: 'Mustache Bash Tickets <contact@mustachebash.com>',
+		to,
+		subject: 'Your Tickets & Confirmation For Mustache Bash 2027',
+		html: `
 <!doctype html>
 <html>
 	<head>
@@ -237,12 +242,10 @@ table[class=body] .article {
 	</body>
 </html>
 		`
-		})
-		.then(mailgunResponse => log.info({ mailgunResponse, guestEmail, confirmation }, 'Receipt email sent'))
-		.catch(err => log.error({ err, guestEmail, confirmation }, 'Receipt email failed to send'));
+	});
 }
 
-export function sendUpgradeReceipt(customerFirstName: string, customerLastName: string, customerEmail: string, confirmation: string, orderId: string, amount: number) {
+export function sendUpgradeReceipt(customerFirstName: string, customerLastName: string, customerEmail: string, confirmation: string, orderId: string, amount: number): void {
 	const to = formatRecipient(customerFirstName, customerLastName, customerEmail);
 	if (!to) {
 		log.warn({ customerEmail }, 'Invalid recipient, email not sent');
@@ -250,13 +253,11 @@ export function sendUpgradeReceipt(customerFirstName: string, customerLastName: 
 	}
 	const htmlFirstName = escapeHtml(customerFirstName);
 
-	mailgun
-		.messages()
-		.send({
-			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to,
-			subject: 'Your VIP Upgrade Confirmation For Mustache Bash 2027',
-			html: `
+	void sendMessage({
+		from: 'Mustache Bash Tickets <contact@mustachebash.com>',
+		to,
+		subject: 'Your VIP Upgrade Confirmation For Mustache Bash 2027',
+		html: `
 <!doctype html>
 <html>
 	<head>
@@ -400,12 +401,10 @@ table[class=body] .article {
 	</body>
 </html>
 		`
-		})
-		.then(mailgunResponse => log.info({ mailgunResponse, customerEmail, confirmation }, 'Receipt email sent'))
-		.catch(err => log.error({ err, customerEmail, confirmation }, 'Receipt email failed to send'));
+	});
 }
 
-export function sendCompReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, orderToken: string) {
+export function sendCompReceipt(guestFirstName: string, guestLastName: string, guestEmail: string, orderToken: string): void {
 	const to = formatRecipient(guestFirstName, guestLastName, guestEmail);
 	if (!to) {
 		log.warn({ guestEmail }, 'Invalid recipient, email not sent');
@@ -413,13 +412,11 @@ export function sendCompReceipt(guestFirstName: string, guestLastName: string, g
 	}
 	const htmlFirstName = escapeHtml(guestFirstName);
 
-	mailgun
-		.messages()
-		.send({
-			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to,
-			subject: 'Your Complimentary Ticket(s) for Mustache Bash',
-			html: `
+	void sendMessage({
+		from: 'Mustache Bash Tickets <contact@mustachebash.com>',
+		to,
+		subject: 'Your Complimentary Ticket(s) for Mustache Bash',
+		html: `
 <!doctype html>
 <html>
 	<head>
@@ -560,12 +557,10 @@ table[class=body] .article {
 	</body>
 </html>
 		`
-		})
-		.then(mailgunResponse => log.info({ mailgunResponse, guestEmail }, 'Comp receipt email sent'))
-		.catch(err => log.error({ err, guestEmail }, 'Comp receipt email failed to send'));
+	});
 }
 
-export function sendTransfereeConfirmation(transfereeFirstName: string, transfereeLastName: string, transfereeEmail: string, parentOrderId: string, orderToken: string) {
+export function sendTransfereeConfirmation(transfereeFirstName: string, transfereeLastName: string, transfereeEmail: string, parentOrderId: string, orderToken: string): void {
 	const to = formatRecipient(transfereeFirstName, transfereeLastName, transfereeEmail);
 	if (!to) {
 		log.warn({ transfereeEmail }, 'Invalid recipient, email not sent');
@@ -573,13 +568,11 @@ export function sendTransfereeConfirmation(transfereeFirstName: string, transfer
 	}
 	const htmlFirstName = escapeHtml(transfereeFirstName);
 
-	mailgun
-		.messages()
-		.send({
-			from: 'Mustache Bash Tickets <contact@mustachebash.com>',
-			to,
-			subject: 'Your Tickets & Transfer Confirmation For San Diego Mustache Bash 2027',
-			html: `
+	void sendMessage({
+		from: 'Mustache Bash Tickets <contact@mustachebash.com>',
+		to,
+		subject: 'Your Tickets & Transfer Confirmation For San Diego Mustache Bash 2027',
+		html: `
 <!doctype html>
 <html>
 	<head>
@@ -723,7 +716,5 @@ table[class=body] .article {
 	</body>
 </html>
 		`
-		})
-		.then(mailgunResponse => log.info({ mailgunResponse, transfereeEmail, parentOrderId }, 'Transferee email sent'))
-		.catch(err => log.error({ err, transfereeEmail, parentOrderId }, 'Transferee email failed to send'));
+	});
 }

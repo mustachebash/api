@@ -2,43 +2,27 @@
  * Orders service handles all order operations and Braintree
  * @type {object}
  */
-import braintree from 'braintree';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import { gateway } from '../utils/payments.js';
 import jwt from 'jsonwebtoken';
-import { v4 as uuidV4 } from 'uuid';
+import { randomUUID as uuidV4 } from 'node:crypto';
 import log from '../utils/log.js';
 import { sql } from '../utils/db.js';
-import { createGuest, updateGuest, type Guest } from '../services/guests.js';
-import { getProduct, getProductAvailability, productScheduleColumns, rollProductTier, type Product } from '../services/products.js';
-import type { Customer } from '../services/customers.js';
-import type { Transaction } from '../services/transactions.js';
-import type { Promo } from '../services/promos.js';
-import { braintree as btConfig, jwt as jwtConfig } from '../config.js';
-
-export const checkoutGraceMs = 5 * 60 * 1000;
+import { buildGuestRecord, findOrCreateCustomer, guestName, type GuestInput } from '../utils/fulfillment.js';
+import type { Guest } from './guests.js';
+import type { TransactionSql } from 'postgres';
+import { isUuid } from '../utils/type-guards.js';
+import { checkoutGraceMs, getProductAvailability, productScheduleColumns, rollProductTier } from '../utils/availability.js';
+import type { Product } from './products.js';
+import type { Customer } from './customers.js';
+import type { Transaction as ProcessorTransaction } from 'braintree';
+import type { Promo } from './promos.js';
+import { jwt as jwtConfig } from '../config.js';
 
 const { orderSecret } = jwtConfig;
 
-const gateway = new braintree.BraintreeGateway({
-	environment: braintree.Environment[btConfig.environment as keyof typeof braintree.Environment],
-	merchantId: btConfig.merchantId!,
-	publicKey: btConfig.publicKey!,
-	privateKey: btConfig.privateKey!
-});
-
-class OrdersServiceError extends Error {
-	code: string;
-	context: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class OrdersServiceError extends ServiceError {}
 
 export type Order = {
 	id: string;
@@ -48,19 +32,19 @@ export type Order = {
 	promoId: string | null;
 	parentOrderId: string | null;
 	status: 'complete' | 'canceled' | 'transferred';
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
-type OrderRow = Omit<Order, 'amount'> & { amount: string };
+type OrderRow = Omit<Order, 'amount'> & { amount: string | null };
 
-type OrderWithItems = Order & {
+export type OrderWithItems = Order & {
 	items: { productId: string; quantity: number }[];
 	customerEmail?: string;
 	customerFirstName?: string;
 	customerLastName?: string;
 };
 
-type OrderRowWithItems = Omit<OrderWithItems, 'amount'> & { amount: string };
+type OrderRowWithItems = Omit<OrderWithItems, 'amount'> & { amount: string | null };
 
 const orderColumns = ['id', 'amount', 'created', 'customer_id', 'promo_id', 'parent_order_id', 'status', 'meta'];
 
@@ -87,78 +71,37 @@ export async function getOrders({
 	sort = 'desc'
 }: { eventId?: string; productId?: string; status?: string; limit?: number; orderBy?: string; sort?: 'asc' | 'desc' } = {}): Promise<OrderWithItems[]> {
 	try {
-		let orders: OrderRowWithItems[];
+		// Filter on a matching item without dropping other products from the order.
+		let scope = sql`TRUE`;
 		if (eventId) {
-			orders = await sql<OrderRowWithItems[]>`
-				WITH FilteredOrders AS (
-					SELECT o.id
-					FROM orders as o
-					LEFT JOIN order_items as i
-						ON o.id = i.order_id
-					LEFT JOIN products as p
-						ON i.product_id = p.id
-					WHERE p.event_id = ${eventId}
-					GROUP BY o.id
+			scope = sql`
+				EXISTS (
+					SELECT 1 FROM order_items oi JOIN products p ON p.id = oi.product_id
+					WHERE oi.order_id = o.id AND p.event_id = ${eventId}
 				)
-				SELECT
-					${sql(orderColumns.map(c => `o.${c}`))},
-					c.email as customer_email,
-					c.first_name as customer_first_name,
-					c.last_name as customer_last_name,
-					${aggregateOrderItems}
-				FROM orders as o
-				LEFT JOIN order_items as i
-					ON o.id = i.order_id
-				LEFT JOIN customers as c
-					ON o.customer_id = c.id
-				WHERE o.id IN (SELECT id FROM FilteredOrders)
-				${status ? sql`AND o.status = ${status}` : sql``}
-				GROUP BY o.id, customer_email, customer_first_name, customer_last_name
-				ORDER BY ${sql(`o.${orderBy}`)} ${sort === 'desc' ? sql`desc` : sql`asc`}
-				${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
 			`;
 		} else if (productId) {
-			orders = await sql<OrderRowWithItems[]>`
-				WITH FilteredOrders AS (
-					SELECT o.id
-					FROM orders as o
-					LEFT JOIN order_items as i
-						ON o.id = i.order_id
-					WHERE i.product_id = ${productId}
-					GROUP BY o.id
+			scope = sql`
+				EXISTS (
+					SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND oi.product_id = ${productId}
 				)
-				SELECT
-					${sql(orderColumns.map(c => `o.${c}`))},
-					${aggregateOrderItems}
-				FROM orders as o
-				LEFT JOIN order_items as i
-					ON o.id = i.order_id
-				WHERE o.id IN (SELECT id FROM FilteredOrders)
-				${status ? sql`AND o.status = ${status}` : sql``}
-				GROUP BY o.id
-				ORDER BY ${sql(`o.${orderBy}`)} ${sort === 'desc' ? sql`desc` : sql`asc`}
-				${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
-			`;
-		} else {
-			orders = await sql<OrderRowWithItems[]>`
-				SELECT
-					${sql(orderColumns.map(c => `o.${c}`))},
-					${aggregateOrderItems}
-				FROM orders as o
-				LEFT JOIN order_items as i
-					ON o.id = i.order_id
-				WHERE 1 = 1
-				${status ? sql`AND o.status = ${status}` : sql``}
-				GROUP BY o.id
-				ORDER BY ${sql(`o.${orderBy}`)} ${sort === 'desc' ? sql`desc` : sql`asc`}
-				${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
 			`;
 		}
-
-		// https://github.com/porsager/postgres#numbers-bigint-numeric
+		const orders = await sql<OrderRowWithItems[]>`
+			SELECT ${sql(orderColumns.map(c => `o.${c}`))},
+			${eventId ? sql`c.email AS customer_email, c.first_name AS customer_first_name, c.last_name AS customer_last_name,` : sql``}
+			${aggregateOrderItems}
+			FROM orders o LEFT JOIN order_items i ON o.id = i.order_id
+			${eventId ? sql`JOIN customers c ON o.customer_id = c.id` : sql``}
+			WHERE ${scope}
+			${status ? sql`AND o.status = ${status}` : sql``}
+			GROUP BY o.id ${eventId ? sql`, c.id` : sql``}
+			ORDER BY ${sql(`o.${orderBy}`)} ${sort === 'desc' ? sql`DESC` : sql`ASC`}
+			${limit ? sql`LIMIT ${limit}` : sql``}
+		`;
 		return orders.map(convertAmountToNumber);
 	} catch (e) {
-		throw new OrdersServiceError('Could not query orders', 'UNKNOWN', e);
+		throw new OrdersServiceError('Could not query orders', 'DB_ERROR', e);
 	}
 }
 
@@ -180,357 +123,203 @@ export type OrderInput = {
 	promoId?: string;
 
 	targetGuestId?: string;
+	marketingOptIn?: boolean;
 };
-export async function createOrder({ paymentMethodNonce, deviceData, cart = [], customer, promoId, targetGuestId }: OrderInput) {
-	// First do some validation
-	if (!cart.length || !paymentMethodNonce || !customer?.firstName || !customer.lastName || !customer.email) throw new OrdersServiceError('Invalid payment parameters', 'INVALID');
+type CheckoutProduct = Pick<Product, 'id' | 'meta' | 'maxQuantity' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
+	price: string;
+	targetProductId: string | null;
+} & (
+		| { type: 'ticket'; eventId: string; admissionTier: string }
+		| { type: 'upgrade'; eventId: string | null; admissionTier: string }
+		| { type: 'accomodation' | 'donation' | 'fee'; eventId: string | null; admissionTier: string | null }
+	);
+type BundleTicket = { id: string; targetProductId: string; eventId: string; admissionTier: string };
 
-	const checkoutTime = Date.now();
-	type CheckoutProduct = Pick<Product, 'id' | 'meta' | 'maxQuantity' | 'availableFrom' | 'availableUntil' | 'nextTierProductId'> & {
-		price: string;
-	} & (
-			| { type: 'ticket'; eventId: string; admissionTier: string }
-			| { type: 'upgrade'; eventId: string | null; admissionTier: string }
-			| { type: 'accomodation' | 'donation' | 'fee'; eventId: string | null; admissionTier: string | null }
-		);
-	type BundleTicket = { id: string; targetProductId: string; eventId: string; admissionTier: string };
+export type CheckoutResult = {
+	order: { id: string; amount: number };
+	transaction: { processorTransactionId: string };
+	customer: Customer;
+};
 
-	const checkoutColumns = sql`
-		p.id, p.type, p.price, p.meta, p.max_quantity, p.event_id, p.admission_tier,
-		${productScheduleColumns}
+async function loadPromo(tx: TransactionSql, promoId: string, cart: OrderInput['cart']) {
+	const [row] = await tx<
+		{ type: Promo['type']; productId: string; productQuantity: number | null; price: string | null; flatDiscount: string | null; percentDiscount: string | null; maxUses: number | null }[]
+	>`
+		SELECT type, product_id, product_quantity, price, flat_discount, percent_discount, max_uses
+		FROM promos WHERE id = ${promoId} AND status = 'active'
+			AND (expiration IS NULL OR expiration > now() AT TIME ZONE 'UTC') FOR UPDATE
 	`;
+	if (!row || !cart.some(item => item.productId === row.productId)) throw new OrdersServiceError('Invalid promo code', 'INVALID');
+	if (row.maxUses !== null) {
+		const [{ uses }] = await tx<{ uses: number }[]>`SELECT count(*)::int as uses FROM orders WHERE promo_id=${promoId}`;
+		if (uses >= row.maxUses) throw new OrdersServiceError('Promo code no longer available', 'GONE');
+	}
+	return row;
+}
 
-	const products = (
-		await sql<(CheckoutProduct & { totalSold: string })[]>`
-			SELECT ${checkoutColumns}, COALESCE(SUM(oi.quantity), 0) as total_sold
-			FROM products as p
-			LEFT JOIN order_items as oi ON p.id = oi.product_id
-			WHERE p.id in ${sql(cart.map(i => i.productId))}
-				AND p.status = 'active'
-				AND p.type <> 'bundle-ticket'
-			GROUP BY p.id
-		`
-	)
-		.filter(product => {
-			const { start, end } = getProductAvailability(product);
-			return (start === null || (start <= checkoutTime && (end === null || start < end))) && (end === null || checkoutTime < end + checkoutGraceMs);
-		})
-		.map(product => ({ ...product, price: Number(product.price), totalSold: Number(product.totalSold) }));
+function priceInCents(price: string, promo?: Awaited<ReturnType<typeof loadPromo>>): number {
+	const cents = Math.round(Number(price) * 100);
+	if (!promo) return cents;
+	if (promo.price !== null) return Math.round(Number(promo.price) * 100);
+	if (promo.flatDiscount !== null) return Math.max(0, cents - Math.round(Number(promo.flatDiscount) * 100));
+	return Math.round((cents * (100 - Number(promo.percentDiscount))) / 100);
+}
 
+async function issueAdmissions(tx: TransactionSql, quantity: number, input: GuestInput): Promise<void> {
+	// Stay below the Postgres bind-parameter limit for large staff-issued bundles.
+	const batchSize = 500;
+	for (let offset = 0; offset < quantity; offset += batchSize) {
+		const guests = Array.from({ length: Math.min(batchSize, quantity - offset) }, (_, i) => buildGuestRecord({ ...input, lastName: guestName(input.lastName, offset + i) }));
+		await tx`INSERT INTO guests ${tx(guests)}`;
+	}
+}
+
+async function prepareOrder(tx: TransactionSql, { cart, customer, promoId, targetGuestId }: OrderInput, checkoutTime: number) {
+	const ids = cart.map(item => item.productId);
+	// Lock the selected tiers and successors in a consistent order before counting committed sales.
+	// Unlimited products can be purchased concurrently.
+	await tx`
+		WITH selected AS (SELECT * FROM products WHERE id IN ${tx(ids)} AND max_quantity > 0)
+		SELECT id FROM products WHERE id IN (SELECT id FROM selected)
+			OR id IN (SELECT next_tier_product_id FROM selected)
+			OR id::text IN (SELECT lower(meta->>'nextTierProductId') FROM selected)
+		ORDER BY id FOR NO KEY UPDATE
+	`;
+	const products = await tx<CheckoutProduct[]>`
+		SELECT id, type, price, meta, max_quantity, event_id, admission_tier, target_product_id, ${productScheduleColumns}
+		FROM products WHERE id IN ${tx(ids)} AND status = 'active' AND type <> 'bundle-ticket'
+		ORDER BY id FOR SHARE
+	`;
 	if (products.length !== cart.length) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
-
-	// Bundle tickets follow their target product's availability, including checkout grace.
-	const bundledProducts = await sql<BundleTicket[]>`
-		SELECT id, target_product_id, event_id, admission_tier
-		FROM products
-		WHERE type = 'bundle-ticket'
-			AND target_product_id in ${sql(products.map(i => i.id))}
-			AND status = 'active'
+	const bundles = await tx<BundleTicket[]>`
+		SELECT id, target_product_id, event_id, admission_tier FROM products
+		WHERE type = 'bundle-ticket' AND target_product_id IN ${tx(ids)} AND status = 'active' ORDER BY id
 	`;
+	const promo = promoId ? await loadPromo(tx, promoId, cart) : undefined;
 
-	let promo: Promo | undefined;
-	if (promoId) {
-		[promo] = (
-			await sql<Promo[]>`
-			SELECT *
-			FROM promos
-			WHERE id = ${promoId}
-			AND status = 'active'
-		`
-		).map(p => ({
-			...p,
-			...(typeof p.price === 'string' ? { price: Number(p.price) } : {}),
-			...(typeof p.percentDiscount === 'string' ? { percentDiscount: Number(p.percentDiscount) } : {}),
-			...(typeof p.flatDiscount === 'string' ? { flatDiscount: Number(p.flatDiscount) } : {})
-		}));
-
-		const [promoUses] = (
-			await sql<{ promoUses: number }[]>`
-			SELECT count(id) as promo_uses
-			FROM orders
-			WHERE promo_id = ${promoId}
-		`
-		).map(pu => pu.promoUses);
-
-		if (!promo) throw new OrdersServiceError('Invalid promo code', 'INVALID');
-		if (typeof promo.maxUses === 'number' && promo.maxUses <= promoUses) throw new OrdersServiceError('Promo code no longer available', 'GONE');
-	}
-
-	// targetGuestId is actually what the user sees as a "ticket", so the 1:1 restriction remains valid per upgrade product, however
-	// the API should maybe allow for an array of objects mapping guestIds to upgrade productIds so a user may upgrade multiple tickets at once
-	let targetGuest: Guest | undefined;
-	if (targetGuestId) {
-		if (products.length !== 1 || products[0].type !== 'upgrade') throw new OrdersServiceError('Missing/incorrect Upgrade Product', 'INVALID');
-
-		[targetGuest] = await sql<Guest[]>`
-			SELECT *
-			FROM guests
-			WHERE id = ${targetGuestId}
-		`;
-
-		if (!targetGuest || targetGuest.status !== 'active') throw new OrdersServiceError('Invalid target guest', 'INVALID');
-	}
-
-	const productsToArchive: typeof products = [];
-	const orderDetails = cart.map(i => {
-		const product = products.find(p => p.id === i.productId);
-		if (!product) throw new OrdersServiceError('Unavailable items in cart', 'GONE');
-		const bundledProduct = bundledProducts.find(p => p.targetProductId === i.productId);
-
-		// The storefront offers at most four per product; single-use promos can explicitly grant a larger bundle.
-		if (i.quantity > 4 && !(promo?.type === 'single-use' && promo.productId === i.productId && (promo.productQuantity ?? 0) >= i.quantity)) {
-			throw new OrdersServiceError('Purchase quantity exceeded', 'INVALID');
-		}
-
-		// Special promo quantity check
-		if (promo && promo.productId === i.productId && promo.type === 'single-use' && promo.productQuantity != null && promo.productQuantity < i.quantity)
-			throw new OrdersServiceError('Promo quantity exceeded', 'INVALID');
-
-		// Special upgrade quantity check
-		if (targetGuest && (targetGuest.admissionTier === product.admissionTier || i.quantity > 1)) throw new OrdersServiceError('Upgrade quantity exceeded', 'INVALID');
-
-		if (typeof product.maxQuantity === 'number' && product.maxQuantity > 0) {
-			// So long as the product was active at start, don't worry if this individual order goes over the max
-			// This minimizes the amount of customers who are buying and get failed orders
-			// if(remaining < i.quantity) throw new OrdersServiceError('Purchase exceeds remaining quantity', 'INVALID');
-
-			const totalSold = product.totalSold + i.quantity;
-
-			if (totalSold >= product.maxQuantity) {
-				productsToArchive.push(product);
-			}
-		}
-
-		return {
-			...i,
-			product,
-			bundledProduct
-		};
-	});
-
-	for (const product of productsToArchive) {
-		try {
-			await rollProductTier(product, 'quantity');
-		} catch (e) {
-			log.error({ err: e, productId: product.id }, 'Failed to archive sold out product');
-		}
-	}
-
-	const productSubtotal = orderDetails
-		.map(i => {
-			// Default to product price
-			let itemPrice = i.product.price;
-
-			// Overwrite/adjust amount if there's a promo that matches
-			// single-use quantity checks are done in the initial order mapping
-			if (promo && promo.productId === i.product.id) {
-				// If we've set a price, that price always applies to each product regardless of quantity
-				if (promo.price) {
-					itemPrice = promo.price;
-				}
-
-				// If there's a percent discount
-				if (promo.flatDiscount && promo.type === 'coupon') {
-					itemPrice = i.product.price - promo.flatDiscount;
-					// Round to 2 decimal places
-					itemPrice = Math.round(itemPrice * 100) / 100;
-				}
-
-				// If there's a percent discount
-				if (promo.percentDiscount && promo.type === 'coupon') {
-					itemPrice = i.product.price - i.product.price * (promo.percentDiscount / 100);
-					// Round to 2 decimal places
-					itemPrice = Math.round(itemPrice * 100) / 100;
-				}
-			}
-
-			return Number(i.quantity) * itemPrice;
-		})
-		.reduce((tot, cur) => tot + cur, 0);
-
-	// We don't sell things for free - if this is 0, there's a bad purchase attempt
-	if (productSubtotal === 0) throw new OrdersServiceError('Empty/Invalid items in cart', 'INVALID');
-
-	// This probably doesn't need a remapping anymore?
-	// Leaving because this is explicit about mapping the subtotal to the total charged
-	const amount = productSubtotal;
-
-	// Find or insert a customer record immediately before attempting charge
-	const normalizedEmail = customer.email.toLowerCase().trim();
-	let dbCustomer: Customer;
-	[dbCustomer] = await sql<Customer[]>`
-		SELECT *
-		FROM customers
-		WHERE email = ${normalizedEmail}
-	`;
-
-	if (!dbCustomer) {
-		const newCustomer = {
-			id: uuidV4(),
-			firstName: customer.firstName.trim(),
-			lastName: customer.lastName.trim(),
-			email: normalizedEmail
-		};
-
-		[dbCustomer] = await sql<Customer[]>`
-			INSERT INTO customers ${sql(newCustomer)}
-			RETURNING *
-		`;
-	}
-
+	if (targetGuestId && (products.length !== 1 || products[0].type !== 'upgrade')) throw new OrdersServiceError('Invalid upgrade', 'INVALID');
 	const orderId = uuidV4();
-	const response = await gateway.transaction.sale({
-		// Get the amount to charge based on the product passed in
-		amount: String(amount),
-		paymentMethodNonce: paymentMethodNonce,
-		...(deviceData && { deviceData }),
-		customer: { firstName: customer.firstName.trim(), lastName: customer.lastName.trim(), email: normalizedEmail },
-		// TODO: include the product ids and quantities
-		customFields: {
-			customer_id: dbCustomer.id,
-			// Note that these use the raw user input values, and not what we have normalized in the DB
-			primary_guest_name: `${customer.firstName} ${customer.lastName}`,
-			primary_guest_email: customer.email,
-			order_id: orderId,
-			...(promoId && { promo_id: promoId })
-		},
-		options: {
-			submitForSettlement: true
-		}
-	});
-
-	// Payment order errored - try again
-	if (!response.success) {
-		throw new OrdersServiceError(`Order error: "${response.message}"`, 'UNKNOWN', response);
-	}
-
-	const braintreeTransaction = response.transaction,
-		btAmount = Number(braintreeTransaction.amount);
-
-	// Package the order, order_item, and transaction objects
-	const order = {
-		id: orderId,
-		customerId: dbCustomer.id,
-		status: 'complete',
-		amount,
-		...(promoId && promo ? { promoId } : {})
-	};
-
-	const orderItems = cart.map(i => ({
-		productId: i.productId,
-		quantity: i.quantity,
-		orderId
-	}));
-
-	// Also add bundled products
-	orderDetails.forEach(i => {
-		if (i.bundledProduct) {
-			orderItems.push({
-				productId: i.bundledProduct.id,
-				quantity: i.quantity,
-				orderId
-			});
-		}
-	});
-
-	const transaction = {
-		id: uuidV4(),
-		amount: !Number.isNaN(btAmount) ? btAmount : null,
-		processor: 'braintree',
-		processorTransactionId: braintreeTransaction.id,
-		processorCreatedAt: braintreeTransaction.createdAt,
-		type: 'sale',
-		orderId
-	};
-
-	// If a promo was used, mark it as claimed
-	if (promoId && promo) {
-		if (promo.type === 'single-use') {
-			await sql`
-				UPDATE promos
-				SET status = 'claimed', updated = now()
-				WHERE id = ${promoId}
+	const items = cart.map(i => ({ ...i, orderId }));
+	const admissions: { eventId: string; admissionTier: string; quantity: number }[] = [];
+	let total = 0;
+	for (const product of products) {
+		const item = cart.find(i => i.productId === product.id);
+		const { start, end } = getProductAvailability(product);
+		if (!item || (start !== null && (start > checkoutTime || (end !== null && start >= end))) || (end !== null && checkoutTime >= end + checkoutGraceMs))
+			throw new OrdersServiceError('Unavailable product', 'GONE');
+		const { quantity } = item;
+		const applied = promo?.productId === product.id ? promo : undefined;
+		const limit = applied?.type === 'single-use' ? (applied.productQuantity ?? 1) : 4;
+		if (quantity > limit) throw new OrdersServiceError('Purchase quantity exceeded', 'INVALID');
+		const unit = priceInCents(product.price, applied);
+		if (unit < 0 || (applied?.price != null && Number(applied.price) === 0)) throw new OrdersServiceError('Invalid price', 'INVALID');
+		total += quantity * unit;
+		if (product.type === 'ticket') admissions.push({ eventId: product.eventId, admissionTier: product.admissionTier, quantity });
+		if (product.type === 'upgrade') {
+			if (!targetGuestId || quantity !== 1) throw new OrdersServiceError('Missing upgrade target', 'INVALID');
+			const [guest] = await tx<Pick<Guest, 'id' | 'admissionTier'>[]>`
+				SELECT g.id, g.admission_tier FROM guests g
+				JOIN products p ON p.id = ${product.targetProductId} AND g.event_id = p.event_id AND g.admission_tier = p.admission_tier
+				WHERE g.id = ${targetGuestId} AND g.status = 'active' FOR UPDATE OF g
 			`;
+			if (!guest || guest.admissionTier === product.admissionTier || (guest.admissionTier === 'vip' && product.admissionTier === 'general'))
+				throw new OrdersServiceError('Invalid upgrade', 'INVALID');
+			await tx`UPDATE guests SET admission_tier=${product.admissionTier},updated=now() WHERE id=${guest.id}`;
+		}
+		for (const bundle of bundles.filter(b => b.targetProductId === product.id)) {
+			items.push({ productId: bundle.id, quantity, orderId });
+			admissions.push({ eventId: bundle.eventId, admissionTier: bundle.admissionTier, quantity });
+		}
+		if (product.maxQuantity !== null && product.maxQuantity > 0) {
+			const [{ sold }] = await tx<{ sold: string }[]>`
+				SELECT coalesce(sum(i.quantity), 0) AS sold FROM order_items i
+				JOIN orders o ON o.id = i.order_id WHERE i.product_id = ${product.id} AND o.status <> 'canceled'
+			`;
+			// The final cart may cross the cap. Subsequent carts must see the new tier.
+			if (Number(sold) + quantity >= product.maxQuantity) await rollProductTier(tx, product, 'quantity');
 		}
 	}
+	if (!Number.isSafeInteger(total) || total <= 0) throw new OrdersServiceError('Invalid subtotal', 'INVALID');
+	const buyer = await findOrCreateCustomer(tx, customer);
+	const order = { id: orderId, customerId: buyer.id, status: 'complete', amount: total / 100, promoId: promoId ?? null };
+	await tx`INSERT INTO orders ${tx(order)}`;
+	await tx`INSERT INTO order_items ${tx(items)}`;
+	for (const { quantity, eventId, admissionTier } of admissions)
+		await issueAdmissions(tx, quantity, { firstName: buyer.firstName, lastName: buyer.lastName, createdReason: 'purchase', orderId, eventId, admissionTier });
+	if (promoId && promo?.type === 'single-use') await tx`UPDATE promos SET status='claimed',updated=now() WHERE id=${promoId}`;
+	return { order, buyer };
+}
 
-	// Write the order to the DB (transaction needed?)
+async function charge({ paymentMethodNonce, deviceData, customer, promoId }: OrderInput, dbCustomer: Customer, orderId: string, amount: number) {
+	const normalizedEmail = customer.email.toLowerCase().trim();
 	try {
-		await sql`
-			INSERT INTO orders ${sql(order)}
-		`;
-		await sql`
-			INSERT INTO order_items ${sql(orderItems)}
-		`;
-		await sql`
-			INSERT INTO transactions ${sql(transaction)}
-		`;
+		const response = await gateway.transaction.sale({
+			// Get the amount to charge based on the product passed in
+			amount: String(amount),
+			paymentMethodNonce: paymentMethodNonce,
+			...(deviceData && { deviceData }),
+			customer: { firstName: customer.firstName.trim(), lastName: customer.lastName.trim(), email: normalizedEmail },
+
+			customFields: {
+				customer_id: dbCustomer.id,
+				// Note that these use the raw user input values, and not what we have normalized in the DB
+				primary_guest_name: `${customer.firstName} ${customer.lastName}`,
+				primary_guest_email: customer.email,
+				order_id: orderId,
+				...(promoId && { promo_id: promoId })
+			},
+			options: {
+				submitForSettlement: true
+			}
+		});
+
+		if (!response.success) throw new OrdersServiceError('Payment declined', 'BRAINTREE_ERROR', response);
+		return response.transaction;
 	} catch (e) {
-		// Don't let this write fail the response - the customer has been charged at this point
-		log.error(e, 'Error writing order/order items/transactions to DB');
+		if (e instanceof OrdersServiceError) throw e;
+		throw new OrdersServiceError('Payment failed', 'BRAINTREE_ERROR', e);
 	}
+}
 
-	// Write a guest with the purchaser's name to the DB
-	orderDetails.forEach(i => {
-		if (i.product.type === 'ticket') {
-			const { eventId, admissionTier } = i.product;
-			for (let j = 0; j < i.quantity; j++) {
-				(async () => {
-					try {
-						await createGuest({
-							firstName: dbCustomer.firstName,
-							lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
-							createdReason: 'purchase',
-							eventId,
-							orderId,
-							admissionTier
-						});
-					} catch (e) {
-						log.error(e, 'Error creating guest');
-					}
-				})();
-			}
-		} else if (i.product.type === 'upgrade' && targetGuest) {
-			for (let j = 0; j < i.quantity; j++) {
-				(async () => {
-					try {
-						await updateGuest(targetGuest.id, {
-							admissionTier: i.product.admissionTier
-						});
-					} catch (e) {
-						log.error(e, 'Error creating guest');
-					}
-				})();
-			}
+// The processor has already moved money. Isolate this last update so a malformed
+// response cannot roll back the order, admissions or reversal.
+async function recordProcessorResult(tx: TransactionSql, orderId: string, transactionId: string, result: ProcessorTransaction): Promise<void> {
+	try {
+		await tx.savepoint(async sp => {
+			await sp`
+				UPDATE transactions
+				SET processor_transaction_id = ${result.id},
+					processor_created_at = ${result.createdAt},
+					amount = ${Number.isFinite(Number(result.amount)) ? Number(result.amount) : null}
+				WHERE id = ${transactionId}
+			`;
+		});
+	} catch (err) {
+		log.error({ err, orderId, transactionId, processorTransactionId: result.id }, 'Payment needs reconciliation');
+	}
+}
+
+export async function createOrder(input: OrderInput): Promise<CheckoutResult> {
+	const checkoutTime = Date.now();
+	let paid: CheckoutResult | undefined;
+	try {
+		return await sql.begin(async tx => {
+			const { order, buyer } = await prepareOrder(tx, input, checkoutTime);
+			const transactionId = uuidV4();
+			await tx`INSERT INTO transactions (id,order_id,type,processor,amount) VALUES (${transactionId},${order.id},'sale','braintree',${order.amount})`;
+			const sale = await charge(input, buyer, order.id, order.amount);
+			paid = { order, customer: buyer, transaction: { processorTransactionId: sale.id } };
+			await recordProcessorResult(tx, order.id, transactionId, sale);
+			return paid;
+		});
+	} catch (e) {
+		if (paid) {
+			log.error({ err: e, orderId: paid.order.id, processorTransactionId: paid.transaction.processorTransactionId }, 'Charged order commit needs reconciliation');
+			return paid;
 		}
-
-		// Handle bundled tickets
-		if (i.bundledProduct) {
-			const { eventId, admissionTier } = i.bundledProduct;
-			for (let j = 0; j < i.quantity; j++) {
-				(async () => {
-					try {
-						await createGuest({
-							firstName: dbCustomer.firstName,
-							lastName: dbCustomer.lastName + (j > 0 ? ` Guest ${j}` : ''),
-							createdReason: 'purchase',
-							eventId,
-							orderId,
-							admissionTier
-						});
-					} catch (e) {
-						log.error(e, 'Error creating guest');
-					}
-				})();
-			}
-		}
-	});
-
-	return {
-		order,
-		transaction,
-		customer: dbCustomer
-	};
+		if (e instanceof OrdersServiceError) throw e;
+		throw new OrdersServiceError('Could not create order', 'DB_ERROR', e);
+	}
 }
 
 export async function generateOrderToken(id: string): Promise<string> {
@@ -544,7 +333,7 @@ export async function generateOrderToken(id: string): Promise<string> {
 		`
 		).map(convertAmountToNumber);
 	} catch (e) {
-		throw new OrdersServiceError('Could not query orders', 'UNKNOWN', e);
+		throw new OrdersServiceError('Could not query orders', 'DB_ERROR', e);
 	}
 
 	if (!order) throw new OrdersServiceError('Order not found', 'NOT_FOUND');
@@ -560,15 +349,14 @@ export async function generateOrderToken(id: string): Promise<string> {
 	);
 }
 
-export type OrderToken = {
-	iss: string;
-	aud: string;
-	iat: number;
-	sub: string;
-};
-
-export function validateOrderToken(token: string): OrderToken {
-	return jwt.verify(token, orderSecret, { issuer: 'mustachebash' }) as OrderToken;
+export function validateOrderToken(token: string): { sub: string } {
+	try {
+		const payload = jwt.verify(token, orderSecret, { issuer: 'mustachebash' });
+		if (typeof payload === 'object' && isUuid(payload.sub)) return { sub: payload.sub };
+		throw new Error('Missing order id');
+	} catch (e) {
+		throw new OrdersServiceError('Invalid order link', 'UNAUTHORIZED', e);
+	}
 }
 
 export async function getOrder(id: string): Promise<OrderWithItems> {
@@ -587,7 +375,7 @@ export async function getOrder(id: string): Promise<OrderWithItems> {
 		`
 		).map(convertAmountToNumber);
 	} catch (e) {
-		throw new OrdersServiceError('Could not query orders', 'UNKNOWN', e);
+		throw new OrdersServiceError('Could not query orders', 'DB_ERROR', e);
 	}
 
 	if (!order) throw new OrdersServiceError('Order not found', 'NOT_FOUND');
@@ -608,189 +396,87 @@ export async function getOrderTransfers(id: string): Promise<Order[]> {
 		`
 		).map(convertAmountToNumber);
 	} catch (e) {
-		throw new OrdersServiceError('Could not query orders', 'UNKNOWN', e);
+		throw new OrdersServiceError('Could not query orders', 'DB_ERROR', e);
 	}
 
 	return transfers;
 }
 
-// Full order refund
+type RefundOrder = {
+	orderStatus: Order['status'];
+	amount: string | null;
+	transactionId: string | null;
+	processor: string | null;
+	processorTransactionId: string | null;
+};
+
+// Pre-stage the ledger entry so a constraint failure cannot follow an irreversible call.
+async function reversePayment(tx: TransactionSql, order: RefundOrder, id: string): Promise<void> {
+	const processorId = order.processorTransactionId;
+	if (order.processor !== 'braintree' || !processorId || !order.transactionId) throw new OrdersServiceError('Missing processor', 'INVALID_PROCESSOR');
+	let original: ProcessorTransaction;
+	try {
+		original = await gateway.transaction.find(processorId);
+	} catch (e) {
+		throw new OrdersServiceError('Could not look up payment', 'BRAINTREE_ERROR', e);
+	}
+	if (original.refundIds?.length || ['voided', 'refunded'].includes(original.status)) throw new OrdersServiceError('Payment already reversed', 'REFUND_NOT_ALLOWED');
+	const type = ['settled', 'settling'].includes(original.status) ? 'refund' : 'void';
+	const transactionId = uuidV4();
+	await tx`
+		INSERT INTO transactions (id, order_id, processor, parent_transaction_id, type, amount)
+		VALUES (${transactionId}, ${id}, 'braintree', ${order.transactionId}, ${type}, ${order.amount})
+	`;
+	let reversal: ProcessorTransaction;
+	try {
+		const result = type === 'refund' ? await gateway.transaction.refund(processorId) : await gateway.transaction.void(processorId);
+		if (!result.success) throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', result);
+		reversal = result.transaction;
+	} catch (e) {
+		if (e instanceof OrdersServiceError) throw e;
+		throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', e);
+	}
+	await recordProcessorResult(tx, id, transactionId, reversal);
+}
+
 export async function refundOrder(id: string): Promise<void> {
-	let order;
 	try {
-		[order] = await sql`
-			SELECT
-				o.status AS order_status,
-				o.amount,
-				t.id AS transaction_id,
-				t.type AS transaction_type,
-				t.processor_transaction_id,
-				processor,
-				t.parent_transaction_id
-			FROM orders AS o
-			LEFT JOIN transactions AS t
-				ON o.id = t.order_id
-			WHERE
-				o.id = ${id};
-		`;
+		await sql.begin(async tx => {
+			const [order] = await tx<RefundOrder[]>`
+				SELECT o.status AS order_status, o.amount, t.id AS transaction_id, t.processor, t.processor_transaction_id
+				FROM orders o LEFT JOIN transactions t ON t.order_id = o.id AND t.type = 'sale'
+				WHERE o.id = ${id} FOR UPDATE OF o
+			`;
+			if (!order) throw new OrdersServiceError('Order not found', 'NOT_FOUND');
+			if (order.orderStatus !== 'complete') throw new OrdersServiceError('Order is not refundable', 'REFUND_NOT_ALLOWED');
+			await tx`UPDATE orders SET status='canceled' WHERE id=${id}`;
+			await tx`UPDATE guests SET status='archived',updated=now() WHERE order_id=${id}`;
+			if (Number(order.amount) !== 0) await reversePayment(tx, order, id);
+		});
 	} catch (e) {
-		throw new OrdersServiceError('Could not query orders', 'UNKNOWN', e);
-	}
-
-	if (!order) throw new OrdersServiceError('Order not found', 'NOT_FOUND');
-	if (order.orderStatus !== 'complete') throw new OrdersServiceError(`Cannot refund order with status: ${order.orderStatus}`, 'REFUND_NOT_ALLOWED');
-
-	// Zero-amount orders (comps) have no Braintree transaction — skip the processor step and just cancel
-	if (Number(order.amount) === 0) {
-		try {
-			await Promise.all([
-				sql`
-					UPDATE orders
-					SET status = 'canceled'
-					WHERE id = ${id}
-				`,
-				sql`
-					UPDATE guests
-					SET status = 'archived', updated = now()
-					WHERE order_id = ${id}
-				`
-			]);
-		} catch (e) {
-			throw new OrdersServiceError('Order cancellation failed', 'UNKNOWN', e);
-		}
-		return;
-	}
-
-	let newTransaction: Pick<Transaction, 'id' | 'orderId' | 'processor' | 'parentTransactionId' | 'type' | 'processorTransactionId' | 'amount'> & { processorCreatedAt: string };
-
-	if (order.processor === 'braintree') {
-		let processorResponse;
-		let type: 'refund' | 'void';
-		try {
-			const { status: processorStatus } = await gateway.transaction.find(order.processorTransactionId);
-
-			if (['settled', 'settling'].includes(processorStatus)) {
-				processorResponse = await gateway.transaction.refund(order.processorTransactionId);
-				type = 'refund';
-			} else {
-				processorResponse = await gateway.transaction.void(order.processorTransactionId);
-				type = 'void';
-			}
-		} catch (e) {
-			throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', e);
-		}
-
-		// Sometimes the call is successful but the refund is not
-		if (!processorResponse.success) throw new OrdersServiceError('Order not refunded', 'BRAINTREE_ERROR', processorResponse);
-
-		newTransaction = {
-			id: uuidV4(),
-			orderId: id,
-			processor: order.processor,
-			parentTransactionId: order.transactionId,
-			type,
-			processorTransactionId: processorResponse.transaction.id,
-			processorCreatedAt: processorResponse.transaction.createdAt,
-			amount: Number(processorResponse.transaction.amount)
-		};
-	} else {
-		throw new OrdersServiceError('Order not refunded', 'INVALID_PROCESSOR');
-	}
-
-	// Mark the order as canceled in our system, archive the guests
-	try {
-		await Promise.all([
-			sql`
-				INSERT INTO transactions ${sql(newTransaction)}
-			`,
-			sql`
-				UPDATE orders
-				SET status = 'canceled'
-				WHERE id = ${id}
-			`,
-			sql`
-				UPDATE guests
-				SET status = 'archived', updated = now()
-				WHERE order_id = ${id}
-			`
-		]);
-	} catch (e) {
-		throw new OrdersServiceError('Order voiding failed', 'UNKNOWN', e);
+		if (e instanceof OrdersServiceError) throw e;
+		throw new OrdersServiceError('Could not cancel order', 'DB_ERROR', e);
 	}
 }
 
-export async function createCompOrder({ promo }: { promo: Promo }): Promise<{ orderId: string; orderToken: string }> {
-	if (!promo.recipientEmail || !promo.recipientName) throw new OrdersServiceError('Comp order requires recipientEmail and recipientName on promo', 'INVALID');
-
-	const nameParts = promo.recipientName.trim().split(' ');
-	const firstName = nameParts[0];
-	const lastName = nameParts.slice(1).join(' ') || '-';
-
-	const normalizedEmail = promo.recipientEmail.toLowerCase().trim();
-	let dbCustomer: Customer;
-	[dbCustomer] = await sql<Customer[]>`
-		SELECT *
-		FROM customers
-		WHERE email = ${normalizedEmail}
-	`;
-
-	if (!dbCustomer) {
-		const newCustomer = {
-			id: uuidV4(),
-			firstName,
-			lastName,
-			email: normalizedEmail
-		};
-		[dbCustomer] = await sql<Customer[]>`
-			INSERT INTO customers ${sql(newCustomer)}
-			RETURNING *
-		`;
+export async function createCompOrder(tx: TransactionSql, promo: Promo): Promise<{ orderId: string; firstName: string; lastName: string; email: string }> {
+	if (!promo.recipientEmail || !promo.recipientName || promo.type !== 'single-use' || promo.price !== 0) throw new OrdersServiceError('Invalid comp', 'INVALID');
+	const [firstName, ...rest] = promo.recipientName.trim().split(' ');
+	const lastName = rest.join(' ') || '-';
+	try {
+		const [product] = await tx<{ eventId: string | null; admissionTier: string | null }[]>`SELECT event_id,admission_tier FROM products WHERE id=${promo.productId}`;
+		if (!product?.eventId || !product.admissionTier) throw new OrdersServiceError('No admission for comp', 'INVALID');
+		const buyer = await findOrCreateCustomer(tx, { email: promo.recipientEmail, firstName, lastName });
+		const orderId = uuidV4(),
+			quantity = promo.productQuantity ?? 1;
+		await tx`INSERT INTO orders (id,customer_id,status,amount,promo_id) VALUES (${orderId},${buyer.id},'complete',0,${promo.id})`;
+		await tx`INSERT INTO order_items (order_id,product_id,quantity) VALUES (${orderId},${promo.productId},${quantity})`;
+		const { eventId, admissionTier } = product;
+		await issueAdmissions(tx, quantity, { firstName, lastName, createdReason: 'comp', orderId, eventId, admissionTier });
+		await tx`UPDATE promos SET status='claimed',updated=now() WHERE id=${promo.id}`;
+		return { orderId, firstName, lastName, email: promo.recipientEmail };
+	} catch (e) {
+		if (e instanceof OrdersServiceError) throw e;
+		throw new OrdersServiceError('Could not create comp', 'DB_ERROR', e);
 	}
-
-	const orderId = uuidV4();
-	const order = {
-		id: orderId,
-		customerId: dbCustomer.id,
-		status: 'complete',
-		amount: 0,
-		promoId: promo.id
-	};
-
-	const orderItem = {
-		orderId,
-		productId: promo.productId,
-		quantity: promo.productQuantity ?? 1
-	};
-
-	await sql`INSERT INTO orders ${sql(order)}`;
-	await sql`INSERT INTO order_items ${sql(orderItem)}`;
-
-	const product = await getProduct(promo.productId);
-
-	const { eventId, admissionTier } = product;
-	const quantity = promo.productQuantity ?? 1;
-	for (let j = 0; j < quantity && eventId && admissionTier; j++) {
-		try {
-			await createGuest({
-				firstName,
-				lastName: lastName + (j > 0 ? ` Guest ${j}` : ''),
-				createdReason: 'comp',
-				orderId,
-				eventId,
-				admissionTier
-			});
-		} catch (e) {
-			log.error(e, 'Error creating comp guest');
-		}
-	}
-
-	await sql`
-		UPDATE promos
-		SET status = 'claimed', updated = now()
-		WHERE id = ${promo.id}
-	`;
-
-	const orderToken = await generateOrderToken(orderId);
-
-	return { orderId, orderToken };
 }

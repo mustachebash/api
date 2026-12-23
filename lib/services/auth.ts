@@ -2,9 +2,11 @@
  * Auth service
  * Handles user authentication and authorization, as well as user management
  */
+import { ServiceError } from '../utils/service-error.js';
 import jwt from 'jsonwebtoken';
-import { v4 as uuidV4 } from 'uuid';
+import { randomUUID as uuidV4 } from 'node:crypto';
 import { OAuth2Client, TokenPayload } from 'google-auth-library';
+import { isUuid } from '../utils/type-guards.js';
 import { sql } from '../utils/db.js';
 import * as config from '../config.js';
 
@@ -15,30 +17,20 @@ export type User = {
 	username: string;
 	displayName: string;
 	role: string;
-	subClaim: string;
+	status: 'active' | 'archived';
+	created: Date;
+	updated: Date;
 };
 
-class AuthServiceError extends Error {
-	code: string;
-	context: unknown;
+class AuthServiceError extends ServiceError {}
 
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
-
+type Principal = Pick<User, 'id' | 'role' | 'displayName'>;
+const roles = ['root', 'god', 'admin', 'write', 'read', 'doorman'];
 type AccessToken = {
 	sub: string;
 	role: string;
-	name: string;
 };
-function generateAccessToken(user: User) {
+function generateAccessToken(user: Principal) {
 	return jwt.sign(
 		{
 			exp: Math.floor(Date.now() / 1000) + 60 * 20, // In seconds, 20m expiration
@@ -51,20 +43,20 @@ function generateAccessToken(user: User) {
 	);
 }
 
-export function validateAccessToken(accessToken: string) {
+export function validateAccessToken(accessToken: string): AccessToken {
 	const tokenPayload = jwt.verify(accessToken, config.jwt.secret, { issuer: 'mustachebash' });
 
-	if (typeof tokenPayload !== 'object' || typeof tokenPayload.sub !== 'string' || !tokenPayload.sub || typeof tokenPayload.role !== 'string')
+	if (typeof tokenPayload !== 'object' || !isUuid(tokenPayload.sub) || typeof tokenPayload.role !== 'string' || !roles.includes(tokenPayload.role))
 		throw new AuthServiceError('Invalid token', 'UNAUTHORIZED');
 
-	return tokenPayload as AccessToken;
+	return { sub: tokenPayload.sub, role: tokenPayload.role };
 }
 
 type RefreshToken = {
 	jti: string;
 	sub: string;
 };
-function generateRefreshToken(user: User, jti: string) {
+function generateRefreshToken(user: Principal, jti: string) {
 	return jwt.sign(
 		{
 			exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30, // In seconds, 30d expiration
@@ -77,16 +69,15 @@ function generateRefreshToken(user: User, jti: string) {
 	);
 }
 
-function validateRefreshToken(refreshToken: string) {
+function validateRefreshToken(refreshToken: string): RefreshToken {
 	const tokenPayload = jwt.verify(refreshToken, config.jwt.secret, { issuer: 'mustachebash', audience: 'mustachebash-refresh' });
 
-	if (typeof tokenPayload !== 'object' || typeof tokenPayload.sub !== 'string' || !tokenPayload.sub || typeof tokenPayload.jti !== 'string' || !tokenPayload.jti)
-		throw new AuthServiceError('Invalid token', 'UNAUTHORIZED');
+	if (typeof tokenPayload !== 'object' || !isUuid(tokenPayload.sub) || !isUuid(tokenPayload.jti)) throw new AuthServiceError('Invalid token', 'UNAUTHORIZED');
 
-	return tokenPayload as RefreshToken;
+	return { sub: tokenPayload.sub, jti: tokenPayload.jti };
 }
 
-export async function authenticateGoogleUser(token: string, { userAgent, ip }: { userAgent: string; ip: string }) {
+export async function authenticateGoogleUser(token: string, { userAgent, ip }: { userAgent: string; ip: string }): Promise<{ accessToken: string; refreshToken: string }> {
 	if (!token) throw new AuthServiceError('Missing token', 'UNAUTHORIZED');
 
 	let payload: TokenPayload | undefined, googleUserId: string | null;
@@ -99,9 +90,7 @@ export async function authenticateGoogleUser(token: string, { userAgent, ip }: {
 		payload = ticket.getPayload();
 		googleUserId = ticket.getUserId();
 	} catch (e) {
-		if (e instanceof Error) throw new AuthServiceError(e.message, 'UNAUTHORIZED');
-
-		throw new AuthServiceError('Failed to verify Google token', 'UNAUTHORIZED');
+		throw new AuthServiceError('Failed to verify Google token', 'UNAUTHORIZED', e);
 	}
 
 	if (!payload || !googleUserId) throw new AuthServiceError('Invalid token', 'UNAUTHORIZED');
@@ -110,142 +99,63 @@ export async function authenticateGoogleUser(token: string, { userAgent, ip }: {
 	if (payload['hd'] !== 'mustachebash.com') throw new AuthServiceError('Invalid email domain', 'UNAUTHORIZED');
 	if (['115750122407052152212'].includes(googleUserId)) throw new AuthServiceError('Disallowed user', 'UNAUTHORIZED');
 
-	let user: User;
+	const { email, name } = payload;
 	try {
-		[user] = await sql<User[]>`
-			SELECT id, display_name, role, sub_claim
-			FROM users
-			WHERE sub_claim = ${googleUserId} OR
-				(sub_claim IS NULL AND username = ${payload['email'] ?? ''})
-		`;
-	} catch (e) {
-		throw new AuthServiceError('Failed to query for user', 'DB_ERROR', e);
-	}
-
-	// Autoinsert the user, since we've verified they're in the org
-	if (!user) {
-		if (!payload['email'] || !payload['name']) throw new AuthServiceError('Missing user data', 'UNAUTHORIZED');
-
-		try {
-			[user] = await sql<User[]>`
-				INSERT INTO users (
-					id,
-					username,
-					display_name,
-					role,
-					sub_claim,
-					authority
-				) VALUES (
-					${uuidV4()},
-					${payload['email']},
-					${payload['name']},
-					'read',
-					${googleUserId},
-					'google'
-				)
-				RETURNING id, display_name, role, sub_claim
+		return await sql.begin(async tx => {
+			let [user] = await tx<(Principal & { subClaim: string | null; status: User['status'] })[]>`
+				SELECT id, display_name, role, sub_claim, status FROM users
+				WHERE sub_claim = ${googleUserId} OR (sub_claim IS NULL AND username = ${email ?? ''}) FOR UPDATE
 			`;
-		} catch (e) {
-			throw new AuthServiceError('Failed to create new user', 'DB_ERROR', e);
-		}
-	}
-
-	// Update sub claims that haven't been paired yet
-	if (user.subClaim === null) {
-		await sql`
-			UPDATE users
-			SET sub_claim = ${googleUserId}, updated = now()
-			WHERE id = ${user.id}
-		`;
-	}
-
-	const accessToken = generateAccessToken(user);
-
-	let refreshToken: string;
-	try {
-		const jti = uuidV4();
-		refreshToken = generateRefreshToken(user, jti);
-
-		await sql`
-			INSERT INTO refresh_tokens (
-				id,
-				user_id,
-				user_agent,
-				ip
-			) VALUES (
-				${jti},
-				${user.id},
-				${userAgent},
-				${ip}
-			)
-		`;
+			if (!user) {
+				if (!email || !name) throw new AuthServiceError('Missing user data', 'UNAUTHORIZED');
+				[user] = await tx<(Principal & { subClaim: string | null; status: User['status'] })[]>`
+					INSERT INTO users(id, username, display_name, role, sub_claim, authority)
+					VALUES (${uuidV4()}, ${email}, ${name}, 'read', ${googleUserId}, 'google')
+					ON CONFLICT(sub_claim) DO UPDATE SET sub_claim = excluded.sub_claim RETURNING id, display_name, role, sub_claim, status
+				`;
+			}
+			if (user.status !== 'active') throw new AuthServiceError('Inactive user', 'UNAUTHORIZED');
+			if (user.subClaim === null) await tx`UPDATE users SET sub_claim=${googleUserId},updated=now() WHERE id=${user.id}`;
+			const jti = uuidV4();
+			await tx`INSERT INTO refresh_tokens(id,user_id,user_agent,ip) VALUES (${jti},${user.id},${userAgent},${ip})`;
+			return { accessToken: generateAccessToken(user), refreshToken: generateRefreshToken(user, jti) };
+		});
 	} catch (e) {
-		throw new AuthServiceError('Failed to save refreshTokenId', 'DB_ERROR', e);
+		if (e instanceof AuthServiceError) throw e;
+		throw new AuthServiceError('Could not sign in', 'DB_ERROR', e);
 	}
-
-	return { accessToken, refreshToken };
 }
 
-export async function refreshAccessToken(refreshToken: string, { userAgent, ip }: { userAgent: string; ip: string }) {
-	let sub: string, jti: string;
+export async function refreshAccessToken(refreshToken: string, { userAgent, ip }: { userAgent: string; ip: string }): Promise<string> {
+	let claims: RefreshToken;
 	try {
-		({ sub, jti } = validateRefreshToken(refreshToken));
+		claims = validateRefreshToken(refreshToken);
 	} catch (e) {
 		throw new AuthServiceError('Invalid refresh token', 'UNAUTHORIZED', e);
 	}
-
-	let user;
 	try {
-		[user] = await sql<User[]>`
-			SELECT id, display_name, role, sub_claim
-			FROM users
-			WHERE id = ${sub}
+		const [user] = await sql<Principal[]>`
+			UPDATE refresh_tokens r SET user_agent = ${userAgent}, ip = ${ip}, last_accessed = now()
+			FROM users u WHERE r.id = ${claims.jti} AND r.user_id = ${claims.sub} AND u.id = r.user_id AND u.status = 'active'
+			RETURNING u.id, u.display_name, u.role
 		`;
+		if (!user) throw new AuthServiceError('Invalid refresh token', 'UNAUTHORIZED');
+		return generateAccessToken(user);
 	} catch (e) {
-		throw new AuthServiceError('Failed to query for user', 'DB_ERROR', e);
+		if (e instanceof AuthServiceError) throw e;
+		throw new AuthServiceError('Could not refresh user', 'DB_ERROR', e);
 	}
-
-	let refreshTokenData;
-	try {
-		[refreshTokenData] = await sql`
-			SELECT user_id
-			FROM refresh_tokens
-			WHERE id = ${jti}
-		`;
-	} catch (e) {
-		throw new AuthServiceError('Failed to query for user', 'DB_ERROR', e);
-	}
-
-	// Revokable refresh tokens
-	if (!refreshTokenData) throw new AuthServiceError('Invalid refresh token', 'UNAUTHORIZED');
-	if (refreshTokenData.userId !== user.id) throw new AuthServiceError('Forged refresh token', 'UNAUTHORIZED');
-
-	// Update the metadata columns for the refresh token
-	try {
-		await sql`
-			UPDATE refresh_tokens
-			SET user_agent = ${userAgent}, ip = ${ip}, last_accessed = now()
-			WHERE id = ${jti}
-		`;
-	} catch (e) {
-		throw new AuthServiceError('Failed to query for user', 'DB_ERROR', e);
-	}
-
-	return generateAccessToken(user);
 }
 
-export function checkScope(userRole: string, scopeRequired: string) {
-	const roles = ['root', 'god', 'admin', 'write', 'read', 'doorman'];
-
-	const userLevel = roles.indexOf(userRole);
-
-	return ~userLevel && userLevel <= roles.indexOf(scopeRequired);
+export function checkScope(userRole: string, scopeRequired: string): boolean {
+	const level = roles.indexOf(userRole);
+	return level >= 0 && level <= roles.indexOf(scopeRequired);
 }
 
-export async function getUsers() {
+export async function getUsers(): Promise<User[]> {
 	let users;
 	try {
-		users = await sql`
+		users = await sql<User[]>`
 			SELECT id, username, display_name, role, status, created, updated
 			FROM users
 		`;
@@ -256,10 +166,10 @@ export async function getUsers() {
 	return users;
 }
 
-export async function getUser(id: string) {
+export async function getUser(id: string): Promise<User> {
 	let user;
 	try {
-		[user] = await sql`
+		[user] = await sql<User[]>`
 			SELECT id, username, display_name, role, status, created, updated
 			FROM users
 			WHERE id = ${id}

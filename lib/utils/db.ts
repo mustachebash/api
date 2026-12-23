@@ -6,7 +6,7 @@
 import postgres from 'postgres';
 import { postgres as pgConfig } from '../config.js';
 
-export type JSONValue = postgres.JSONValue;
+export type Metadata = Record<string, postgres.JSONValue>;
 
 export const sql = postgres({
 	host: pgConfig.host,
@@ -14,7 +14,9 @@ export const sql = postgres({
 	username: pgConfig.username,
 	password: pgConfig.password,
 	database: pgConfig.database,
-	debug: process.env.NODE_ENV === 'development',
 	ssl: 'prefer',
 	transform: postgres.camel
 });
+
+// Routes can coordinate a multi-domain write without issuing SQL.
+export const withTransaction = sql.begin;

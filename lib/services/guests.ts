@@ -3,24 +3,13 @@
  * Handles all guest/ticket actions
  * @type {Object}
  */
-import crypto from 'crypto';
-import { v4 as uuidV4 } from 'uuid';
-import { sql, type JSONValue } from '../utils/db.js';
+import type { Metadata } from '../utils/db.js';
+import { ServiceError } from '../utils/service-error.js';
+import { buildGuestRecord, type GuestInput } from '../utils/fulfillment.js';
+import type { GuestUpdateInput } from '../utils/validation.js';
+import { sql } from '../utils/db.js';
 
-class GuestsServiceError extends Error {
-	code: string;
-	context?: unknown;
-
-	constructor(message = 'An unknown error occured', code = 'UNKNOWN', context?: unknown) {
-		super(message);
-
-		this.name = this.constructor.name;
-		this.code = code;
-		this.context = context;
-
-		Error.captureStackTrace(this, this.constructor);
-	}
-}
+class GuestsServiceError extends ServiceError {}
 
 export type Guest = {
 	id: string;
@@ -36,59 +25,23 @@ export type Guest = {
 	checkInTime: Date | null;
 	orderId: string | null;
 	eventId: string;
-	meta: Record<string, unknown>;
+	meta: Metadata;
 };
 
 const guestColumns = ['id', 'first_name', 'last_name', 'admission_tier', 'created', 'updated', 'updated_by', 'created_by', 'created_reason', 'status', 'check_in_time', 'order_id', 'event_id', 'meta'];
 
-export type GuestInput = {
-	firstName: string;
-	lastName: string;
-	createdReason: 'purchase' | 'comp' | 'transfer';
-	orderId?: string | null;
-	createdBy?: string | null;
-	eventId: string;
-	admissionTier: string;
-	meta?: Record<string, unknown>;
-};
-
-/**
- * Validate guest input and build the row to insert (new id and ticket seed), without writing it
- */
-export function buildGuestRecord({ firstName, lastName, createdReason, orderId = null, createdBy = null, eventId, admissionTier, meta }: GuestInput) {
-	if (!firstName || !lastName || !eventId || !admissionTier || !createdReason || (orderId === null && createdReason === 'purchase')) throw new GuestsServiceError('Missing guest data', 'INVALID');
-
-	return {
-		id: uuidV4(),
-		firstName: firstName.trim(),
-		lastName: lastName.trim(),
-		admissionTier,
-		orderId,
-		eventId,
-		createdBy,
-		createdReason,
-		ticketSeed: crypto.randomBytes(12).toString('hex'),
-		meta: {
-			...meta
-		}
-	};
-}
-
 export async function createGuest(input: GuestInput): Promise<Guest> {
-	const guest = buildGuestRecord(input);
-
 	try {
+		const guest = buildGuestRecord(input);
 		const [createdGuest] = await sql<Guest[]>`
-			INSERT INTO guests ${sql({ ...guest, meta: sql.json(guest.meta as JSONValue) })}
+			INSERT INTO guests ${sql({ ...guest, meta: sql.json(guest.meta) })}
 			RETURNING ${sql(guestColumns)}
 		`;
-
 		return createdGuest;
 	} catch (e) {
-		throw new GuestsServiceError('Could not create product', 'UNKNOWN', e);
+		throw new GuestsServiceError('Could not create guest', 'DB_ERROR', e);
 	}
 }
-
 type GuestQueryOptions = {
 	limit?: number;
 	eventId?: string;
@@ -97,23 +50,22 @@ type GuestQueryOptions = {
 	orderBy?: string;
 	sort?: 'asc' | 'desc';
 };
-
 export async function getGuests({ limit, eventId, admissionTier, createdReason, orderBy = 'created', sort = 'desc' }: GuestQueryOptions = {}): Promise<Guest[]> {
 	try {
 		const guests = await sql<Guest[]>`
-			SELECT ${sql(guestColumns)}
-			FROM guests
-			WHERE 1 = 1
-			${eventId ? sql`AND event_id = ${eventId}` : sql``}
-			${admissionTier ? sql`AND admission_tier = ${admissionTier}` : sql``}
-			${createdReason ? sql`AND created_reason = ${createdReason}` : sql``}
-			ORDER BY ${sql(orderBy)} ${sort === 'desc' ? sql`desc` : sql`asc`}
-			${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
+						SELECT ${sql(guestColumns)}
+						FROM guests
+						WHERE 1 = 1
+						${eventId ? sql`AND event_id = ${eventId}` : sql``}
+						${admissionTier ? sql`AND admission_tier = ${admissionTier}` : sql``}
+						${createdReason ? sql`AND created_reason = ${createdReason}` : sql``}
+						ORDER BY ${sql(orderBy)} ${sort === 'desc' ? sql`desc` : sql`asc`}
+						${limit && Number(limit) ? sql`LIMIT ${limit}` : sql``}
 		`;
 
 		return guests;
 	} catch (e) {
-		throw new GuestsServiceError('Could not query guests', 'UNKNOWN', e);
+		throw new GuestsServiceError('Could not query guests', 'DB_ERROR', e);
 	}
 }
 
@@ -126,7 +78,7 @@ export async function getGuest(id: string): Promise<Guest> {
 			WHERE id = ${id}
 		`;
 	} catch (e) {
-		throw new GuestsServiceError('Could not query guest', 'UNKNOWN', e);
+		throw new GuestsServiceError('Could not query guest', 'DB_ERROR', e);
 	}
 
 	if (!guest) throw new GuestsServiceError('Guest not found', 'NOT_FOUND');
@@ -134,69 +86,52 @@ export async function getGuest(id: string): Promise<Guest> {
 	return guest;
 }
 
-export async function updateGuest(id: string, updates: Record<string, unknown>): Promise<Guest> {
+export async function updateGuest(id: string, updates: GuestUpdateInput & { updatedBy: string }): Promise<Guest> {
 	for (const u in updates) {
 		// Update whitelist
 		if (!['status', 'firstName', 'lastName', 'updatedBy', 'meta', 'admissionTier'].includes(u)) throw new GuestsServiceError('Invalid guest data', 'INVALID');
 	}
 
 	if (Object.keys(updates).length === 1 && updates.updatedBy) throw new GuestsServiceError('Invalid guest data', 'INVALID');
-	if (updates.status === 'archived') throw new GuestsServiceError('Cannot directly update guest status to `archived`', 'INVALID');
 
-	// Checkin logic
-	if (updates.status) {
-		if (updates.status === 'checked_in') {
-			updates.checkInTime = sql`now()`;
-		} else {
-			updates.checkInTime = null;
-		}
-	}
+	const fields = { ...updates, ...(updates.status && { checkInTime: updates.status === 'checked_in' ? new Date() : null }) };
 
-	if (Object.keys(updates).length === 1 && updates.updatedBy) throw new GuestsServiceError('Invalid product data', 'INVALID');
-
-	// Prevent accidental downgrading of a guest below their purchased tier
-	// TODO: this also inadvertantly prevents from upgrading guests that were created by transfers
-	let minimumAdmissionTier: { admissionTier: string } | undefined;
-	if (updates.admissionTier) {
-		try {
-			[minimumAdmissionTier] = await sql<{ admissionTier: string }[]>`
-				SELECT p.admission_tier
-				FROM guests AS g
-				LEFT JOIN order_items AS oi
-					ON g.order_id = oi.order_id
-				LEFT JOIN products AS p
-					ON oi.product_id = p.id
-					AND g.event_id = p.event_id
-				WHERE g.id = ${id}
-				AND p.id IS NOT NULL
-			`;
-		} catch (e) {
-			throw new GuestsServiceError('Could not query guest', 'UNKNOWN', e);
-		}
-
-		if (!minimumAdmissionTier) throw new GuestsServiceError('Guest not found', 'NOT_FOUND');
-
-		// TODO: make this a tiered access list similar to user roles so we can support multiple levels in the future
-		if (minimumAdmissionTier.admissionTier === 'vip' && updates.admissionTier === 'general') {
-			throw new GuestsServiceError('Cannot downgrade VIP guest to general admission', 'INVALID');
-		}
-	}
-
-	let updatedGuest: Guest | undefined;
 	try {
-		[updatedGuest] = await sql<Guest[]>`
-			UPDATE guests
-			SET ${sql(updates)}, updated = now()
-			WHERE id = ${id}
-			RETURNING ${sql(guestColumns)}
-		`;
+		return await sql.begin(async tx => {
+			const [guest] = await tx<Pick<Guest, 'status' | 'orderId' | 'eventId' | 'admissionTier'>[]>`
+				SELECT status, order_id, event_id, admission_tier FROM guests WHERE id = ${id} FOR UPDATE
+			`;
+			if (!guest) throw new GuestsServiceError('Guest not found', 'NOT_FOUND');
+			if (updates.status && guest.status === 'archived' && guest.orderId) {
+				const [order] = await tx<{ status: string }[]>`SELECT status FROM orders WHERE id = ${guest.orderId}`;
+				if (order.status !== 'complete') throw new GuestsServiceError('Cannot restore a retired ticket', 'INVALID');
+			}
+			// Transfer children have no order_items. Walk the parent chain to protect purchased VIP admission.
+			if (updates.admissionTier === 'general' && guest.admissionTier === 'vip' && guest.orderId) {
+				const [vip] = await tx<{ id: string }[]>`
+					WITH RECURSIVE lineage AS (
+						SELECT id, parent_order_id FROM orders WHERE id = ${guest.orderId}
+						UNION
+						SELECT o.id, o.parent_order_id FROM orders o JOIN lineage l ON l.parent_order_id = o.id
+					)
+					SELECT p.id FROM lineage l
+					JOIN order_items i ON i.order_id = l.id
+					JOIN products p ON p.id = i.product_id
+					WHERE p.event_id = ${guest.eventId} AND p.admission_tier = 'vip' LIMIT 1
+				`;
+				if (vip) throw new GuestsServiceError('Cannot downgrade a purchased VIP admission', 'INVALID');
+			}
+			const [updated] = await tx<Guest[]>`
+				UPDATE guests SET ${tx(fields)}, updated = now()
+				WHERE id = ${id}
+				RETURNING ${tx(guestColumns)}
+			`;
+			return updated;
+		});
 	} catch (e) {
-		throw new GuestsServiceError('Could not update guest', 'UNKNOWN', e);
+		if (e instanceof GuestsServiceError) throw e;
+		throw new GuestsServiceError('Could not update guest', 'DB_ERROR', e);
 	}
-
-	if (!updatedGuest) throw new GuestsServiceError('guest not found', 'NOT_FOUND');
-
-	return updatedGuest;
 }
 
 export async function archiveGuest(id: string, updatedBy: string): Promise<Guest> {
@@ -209,7 +144,7 @@ export async function archiveGuest(id: string, updatedBy: string): Promise<Guest
 			RETURNING ${sql(guestColumns)}
 		`;
 	} catch (e) {
-		throw new GuestsServiceError('Could not archive guest', 'UNKNOWN', e);
+		throw new GuestsServiceError('Could not archive guest', 'DB_ERROR', e);
 	}
 
 	if (!guest) throw new GuestsServiceError('Guest not found', 'NOT_FOUND');
